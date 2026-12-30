@@ -6,7 +6,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
@@ -44,37 +44,45 @@ use crate::updater::{
 struct DpapiSessionBundle {
     user_key_b64: String,
     access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
     server_url: String,
     #[serde(default)]
     email: String,
 }
 
-fn protect_session_bundle(
+struct UnprotectedSessionBundle {
+    user_key: UserSymmetricKey,
+    access_token: Zeroizing<String>,
+    refresh_token: Option<Zeroizing<String>>,
+    server_url: String,
+    email: String,
+}
+
+fn encode_session_bundle_json(
     user_key: &UserSymmetricKey,
     access_token: &str,
+    refresh_token: Option<&str>,
     server_url: &str,
     email: &str,
-) -> Result<Vec<u8>, vkey_win::WinError> {
+) -> Result<Zeroizing<Vec<u8>>, vkey_win::WinError> {
     let raw_key = user_key.to_bytes();
     let bundle = DpapiSessionBundle {
         user_key_b64: B64.encode(&*raw_key),
         access_token: access_token.to_string(),
+        refresh_token: refresh_token
+            .filter(|rt| !rt.trim().is_empty())
+            .map(str::to_string),
         server_url: server_url.to_string(),
         email: email.to_string(),
     };
-    let json = Zeroizing::new(
-        serde_json::to_vec(&bundle).map_err(|e| vkey_win::WinError::Api(e.to_string()))?,
-    );
-    dpapi_protect(&json)
+    serde_json::to_vec(&bundle)
+        .map(Zeroizing::new)
+        .map_err(|e| vkey_win::WinError::Api(e.to_string()))
 }
 
-fn unprotect_session_bundle(
-    blob: &[u8],
-) -> Result<(UserSymmetricKey, Zeroizing<String>, String, String), String> {
-    let plain = dpapi_unprotect(blob).map_err(|e| {
-        format!("DPAPI 解密失败（若重置过账户密码请使用主密码重新登录）: {e}")
-    })?;
-    let bundle: DpapiSessionBundle = serde_json::from_slice(&plain).map_err(|_| {
+fn decode_session_bundle_json(plain: &[u8]) -> Result<UnprotectedSessionBundle, String> {
+    let bundle: DpapiSessionBundle = serde_json::from_slice(plain).map_err(|_| {
         "检测到旧版或无效的 DPAPI 恢复数据，请使用主密码重新登录以迁移".to_string()
     })?;
     if bundle.email.trim().is_empty() || bundle.server_url.trim().is_empty() {
@@ -88,12 +96,36 @@ fn unprotect_session_bundle(
     );
     let user_key = UserSymmetricKey::from_bytes(&raw_key)
         .ok_or_else(|| "DPAPI 密钥长度无效，请使用主密码重新登录".to_string())?;
-    Ok((
+    let refresh_token = bundle
+        .refresh_token
+        .as_deref()
+        .filter(|rt| !rt.trim().is_empty())
+        .map(|rt| Zeroizing::new(rt.to_string()));
+    Ok(UnprotectedSessionBundle {
         user_key,
-        Zeroizing::new(bundle.access_token.clone()),
-        bundle.server_url.clone(),
-        bundle.email.clone(),
-    ))
+        access_token: Zeroizing::new(bundle.access_token.clone()),
+        refresh_token,
+        server_url: bundle.server_url.clone(),
+        email: bundle.email.clone(),
+    })
+}
+
+fn protect_session_bundle(
+    user_key: &UserSymmetricKey,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    server_url: &str,
+    email: &str,
+) -> Result<Vec<u8>, vkey_win::WinError> {
+    let json = encode_session_bundle_json(user_key, access_token, refresh_token, server_url, email)?;
+    dpapi_protect(&json)
+}
+
+fn unprotect_session_bundle(blob: &[u8]) -> Result<UnprotectedSessionBundle, String> {
+    let plain = dpapi_unprotect(blob).map_err(|e| {
+        format!("DPAPI 解密失败（若重置过账户密码请使用主密码重新登录）: {e}")
+    })?;
+    decode_session_bundle_json(&plain)
 }
 
 fn dpapi_bundle_matches_account(
@@ -268,6 +300,9 @@ struct DaemonShared {
     /// Monotonically incremented on cache clear / logout / account switch so in-flight syncs
     /// cannot recreate a deleted cache file or overwrite cleared sync metadata.
     cache_generation: AtomicU64,
+    /// Set when persisting a rotated token to DPAPI fails so subsequent syncs or settings saves
+    /// automatically retry persisting the in-memory session bundle.
+    dpapi_persist_dirty: AtomicBool,
     /// Serializes concurrent `RpcRequest::Sync` operations (UI + tray) so older responses
     /// can never overwrite newer ones out of order.
     sync_op_lock: tokio::sync::Mutex<()>,
@@ -287,6 +322,7 @@ impl DaemonShared {
 
     fn lock_vault(&self, reason: &str) {
         self.lock_generation.fetch_add(1, Ordering::SeqCst);
+        self.dpapi_persist_dirty.store(false, Ordering::SeqCst);
         let mut vault = self.vault.lock().unwrap_or_else(|e| e.into_inner());
         if vault.is_unlocked() {
             vault.lock();
@@ -294,10 +330,48 @@ impl DaemonShared {
         }
     }
 
+    fn try_persist_session_bundle_locked(&self, vault: &VaultState, cfg: &VkeyConfig) -> bool {
+        if !(cfg.windows_hello_enabled || cfg.dpapi_auto_recover) {
+            self.dpapi_persist_dirty.store(false, Ordering::SeqCst);
+            return true;
+        }
+        let (Some(uk), Some(tok), Some(srv), Some(email)) = (
+            vault.user_key(),
+            vault.access_token(),
+            vault.session_server_url(),
+            vault.session_email(),
+        ) else {
+            return true;
+        };
+        if !dpapi_bundle_matches_account(email, srv, cfg) {
+            warn!("skipping DPAPI session bundle persistence due to account/server mismatch");
+            return false;
+        }
+        match protect_session_bundle(uk, tok, vault.refresh_token(), srv, email) {
+            Ok(blob) => match write_file_atomic(&self.wrapped_key_path, &blob) {
+                Ok(()) => {
+                    self.dpapi_persist_dirty.store(false, Ordering::SeqCst);
+                    true
+                }
+                Err(err) => {
+                    self.dpapi_persist_dirty.store(true, Ordering::SeqCst);
+                    error!(%err, "failed to persist refreshed session token to DPAPI bundle; will retry on next sync");
+                    false
+                }
+            },
+            Err(err) => {
+                self.dpapi_persist_dirty.store(true, Ordering::SeqCst);
+                warn!(%err, "failed to wrap refreshed session token into DPAPI bundle; will retry on next sync");
+                false
+            }
+        }
+    }
+
     fn lock_vault_manual(&self, reason: &str) -> Result<(), String> {
         let mut vault = self.vault.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
         self.lock_generation.fetch_add(1, Ordering::SeqCst);
+        self.dpapi_persist_dirty.store(false, Ordering::SeqCst);
         if vault.is_unlocked() {
             vault.lock();
             info!(reason, "vault manually locked and sensitive memory zeroized");
@@ -436,6 +510,7 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
         vault: Arc::new(Mutex::new(VaultState::Locked)),
         lock_generation: AtomicU64::new(0),
         cache_generation: AtomicU64::new(0),
+        dpapi_persist_dirty: AtomicBool::new(false),
         sync_op_lock: tokio::sync::Mutex::new(()),
         sync_status: Mutex::new(SyncStatusState {
             last_sync_at: initial_sync_at,
@@ -451,13 +526,13 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
         let cfg_snap = shared.config_snapshot();
         if let Ok(blob) = std::fs::read(&shared.wrapped_key_path) {
             match unprotect_session_bundle(&blob) {
-                Ok((user_key, access_token, server_url, bundle_email)) => {
-                    if !dpapi_bundle_matches_account(&bundle_email, &server_url, &cfg_snap) {
+                Ok(bundle) => {
+                    if !dpapi_bundle_matches_account(&bundle.email, &bundle.server_url, &cfg_snap) {
                         warn!("startup DPAPI bundle account/server mismatch; skipping auto-recovery");
                     } else {
                         let (folders, items, cached_keys) = initial_cache
                             .take()
-                            .map(|(sync_data, _)| extract_vault_data(sync_data, &user_key))
+                            .map(|(sync_data, _)| extract_vault_data(sync_data, &bundle.user_key))
                             .unwrap_or_default();
                         let count = items.len();
                         let key_count = cached_keys.len();
@@ -468,9 +543,11 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap_or_else(|e| e.into_inner())
                             .unlock(
                                 session_id,
-                                server_url,
-                                user_key,
-                                access_token,
+                                bundle.server_url,
+                                bundle.email,
+                                bundle.user_key,
+                                bundle.access_token,
+                                bundle.refresh_token,
                                 folders,
                                 items,
                                 cached_keys,
@@ -707,6 +784,7 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     match protect_session_bundle(
                         &outcome.user_key,
                         &outcome.access_token,
+                        outcome.refresh_token.as_deref().map(String::as_str),
                         &server_url,
                         &email,
                     ) {
@@ -737,7 +815,7 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
 
                 let mut next_cfg = cfg.clone();
                 next_cfg.server_url = server_url.clone();
-                next_cfg.email = email;
+                next_cfg.email = email.clone();
                 next_cfg.manually_locked = false;
                 if let Err(e) = next_cfg.save(&shared.config_path) {
                     let mut msg = format!("保存配置文件失败: {e}");
@@ -755,11 +833,14 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     return RpcResponse::Error { message: msg };
                 }
                 *cfg = next_cfg;
+                shared.dpapi_persist_dirty.store(false, Ordering::SeqCst);
                 vault.unlock(
                     session_id,
                     server_url,
+                    email,
                     outcome.user_key,
                     outcome.access_token,
+                    outcome.refresh_token,
                     folders,
                     items,
                     keys,
@@ -845,14 +926,13 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 Ok(b) => b,
                 Err(e) => return RpcResponse::Error { message: e.to_string() },
             };
-            let (user_key, access_token, bound_server_url, bundle_email) =
-                match unprotect_session_bundle(&blob) {
-                    Ok(v) => v,
-                    Err(message) => return RpcResponse::Error { message },
-                };
+            let bundle = match unprotect_session_bundle(&blob) {
+                Ok(v) => v,
+                Err(message) => return RpcResponse::Error { message },
+            };
 
             let (folders, items, cached_keys) = load_cached_vault(&shared.vault_cache_path)
-                .map(|(sync_data, _)| extract_vault_data(sync_data, &user_key))
+                .map(|(sync_data, _)| extract_vault_data(sync_data, &bundle.user_key))
                 .unwrap_or_default();
             let item_count = items.len();
             let key_count = cached_keys.len();
@@ -868,7 +948,7 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                         message: "验证期间发生锁定或 Windows Hello 已被禁用，已中止解锁".into(),
                     };
                 }
-                if !dpapi_bundle_matches_account(&bundle_email, &bound_server_url, &cur_cfg) {
+                if !dpapi_bundle_matches_account(&bundle.email, &bundle.server_url, &cur_cfg) {
                     return RpcResponse::Error {
                         message: "DPAPI 封装密钥与当前配置的账号或服务器不匹配，请使用主密码重新登录".into(),
                     };
@@ -881,9 +961,11 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 }
                 vault.unlock(
                     session_id,
-                    bound_server_url,
-                    user_key,
-                    access_token,
+                    bundle.server_url,
+                    bundle.email,
+                    bundle.user_key,
+                    bundle.access_token,
+                    bundle.refresh_token,
                     folders,
                     items,
                     cached_keys,
@@ -927,6 +1009,10 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                         message: "Vault 未解锁或会话已变更，请重新登录".into(),
                     };
                 }
+                if shared.dpapi_persist_dirty.load(Ordering::SeqCst) {
+                    let cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = shared.try_persist_session_bundle_locked(&vault, &cur_cfg);
+                }
                 match (
                     vault.session_id(),
                     vault.session_server_url(),
@@ -946,25 +1032,123 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     }
                 }
             };
+            let record_sync_failure_if_current =
+                |message: String, relogin_required: bool| -> RpcResponse {
+                    let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                    if shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
+                        && vault.session_id() == Some(session_id)
+                    {
+                        let mut st = shared
+                            .sync_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        st.record_failure();
+                        return RpcResponse::SyncError {
+                            message,
+                            sync_revision: st.sync_revision,
+                            relogin_required,
+                        };
+                    }
+                    RpcResponse::Error { message }
+                };
             // Always send bearer token strictly to the server URL that issued this session.
             let client = match BitwardenClient::new(&bound_server_url) {
                 Ok(c) => c,
                 Err(e) => {
-                    let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                    if shared.lock_generation.load(Ordering::SeqCst) == gen_before
-                        && shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
-                        && vault.session_id() == Some(session_id)
-                    {
-                        shared
-                            .sync_status
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_failure();
-                    }
-                    return RpcResponse::Error { message: e.to_string() };
+                    return record_sync_failure_if_current(e.to_string(), false);
                 }
             };
-            match client.fetch_encrypted_vault(&token).await {
+            let sync_result = match client.fetch_encrypted_vault(&token).await {
+                Ok(v) => Ok(v),
+                Err(BitwardenError::Server { status: 401, .. }) => {
+                    // Re-verify session is still live BEFORE copying refresh_token or hitting
+                    // `/identity/connect/token`, so a Lock/Logout during the first request never
+                    // triggers an orphaned token rotation.
+                    let refresh_token = {
+                        let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                        if vault.session_id() != Some(session_id) {
+                            return RpcResponse::Error {
+                                message: "同步期间会话已锁定或变更，已取消刷新令牌".into(),
+                            };
+                        }
+                        vault
+                            .refresh_token()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|rt| Zeroizing::new(rt.to_string()))
+                    };
+                    let Some(rt) = refresh_token else {
+                        return record_sync_failure_if_current(
+                            "登录会话已过期（401），当前本地会话缺少刷新令牌，请锁定后使用主密码重新登录以启用自动续期".into(),
+                            true,
+                        );
+                    };
+                    info!("vault sync returned 401; attempting OAuth2 refresh_token exchange");
+                    let refreshed = match client.refresh_access_token(&rt).await {
+                        Ok(r) => r,
+                        Err(BitwardenError::RefreshTokenRejected { message, .. }) => {
+                            return record_sync_failure_if_current(
+                                format!(
+                                    "登录会话已过期且刷新令牌已失效，请锁定后使用主密码重新登录（{message}）"
+                                ),
+                                true,
+                            );
+                        }
+                        Err(BitwardenError::Server { status, message }) => {
+                            return record_sync_failure_if_current(
+                                format!("刷新访问令牌失败（HTTP {status}）：{message}"),
+                                false,
+                            );
+                        }
+                        Err(BitwardenError::Http(http_err)) => {
+                            return record_sync_failure_if_current(
+                                format!("刷新访问令牌时遇到临时网络错误，请稍后重试（{http_err}）"),
+                                false,
+                            );
+                        }
+                        Err(other_err) => {
+                            return record_sync_failure_if_current(
+                                format!("刷新访问令牌失败：{other_err}"),
+                                false,
+                            );
+                        }
+                    };
+                    drop(rt);
+                    // Commit rotated tokens strictly based on active `session_id` (NOT
+                    // `cache_generation` or recovery-policy toggles) so a concurrent `ClearCache`
+                    // or settings toggle can never discard a server-rotated refresh token.
+                    {
+                        let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                        let cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                        if !vault.update_tokens_for_session(
+                            session_id,
+                            refreshed.access_token.clone(),
+                            refreshed.refresh_token.clone(),
+                        ) {
+                            return RpcResponse::Error {
+                                message: "刷新令牌期间发生锁定或会话变更事件，已丢弃结果".into(),
+                            };
+                        }
+                        let _ = shared.try_persist_session_bundle_locked(&vault, &cur_cfg);
+                    }
+                    if shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before {
+                        return RpcResponse::Error {
+                            message: "同步期间缓存状态已变更，已保留新令牌并取消缓存写入".into(),
+                        };
+                    }
+                    match client.fetch_encrypted_vault(&refreshed.access_token).await {
+                        Ok(v) => Ok(v),
+                        Err(BitwardenError::Server { status: 401, .. }) => {
+                            return record_sync_failure_if_current(
+                                "登录会话已过期（401），刷新令牌后同步仍被拒绝，请锁定后使用主密码重新登录".into(),
+                                true,
+                            );
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            match sync_result {
                 Ok(encrypted_vault) => {
                     if shared.lock_generation.load(Ordering::SeqCst) != gen_before
                         || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
@@ -1033,20 +1217,7 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                         message: format!("同步完成，共 {item_count} 条凭据（含 {key_count} 个 SSH 密钥）"),
                     }
                 }
-                Err(e) => {
-                    let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                    if shared.lock_generation.load(Ordering::SeqCst) == gen_before
-                        && shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
-                        && vault.session_id() == Some(session_id)
-                    {
-                        shared
-                            .sync_status
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_failure();
-                    }
-                    RpcResponse::Error { message: e.to_string() }
-                }
+                Err(e) => record_sync_failure_if_current(e.to_string(), false),
             }
         }
 
@@ -1213,19 +1384,32 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 }
 
                 // Enforce Windows Hello / DPAPI recovery lifecycle atomically with config commit.
+                let prev_wrapped = match read_existing_file_snapshot(&shared.wrapped_key_path) {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        return RpcResponse::Error {
+                            message: format!("读取现有 DPAPI 封装密钥失败: {err}"),
+                        };
+                    }
+                };
+                let mut wrapped_changed = false;
+                let mut clear_dirty_on_commit = false;
                 if config.windows_hello_enabled || config.dpapi_auto_recover {
                     if let (Some(uk), Some(tok), Some(srv)) = (
                         vault.user_key(),
                         vault.access_token(),
                         vault.session_server_url(),
                     ) {
-                        match protect_session_bundle(uk, tok, srv, &config.email) {
+                        let email = vault.session_email().unwrap_or(&config.email);
+                        match protect_session_bundle(uk, tok, vault.refresh_token(), srv, email) {
                             Ok(blob) => {
                                 if let Err(err) = write_file_atomic(&shared.wrapped_key_path, &blob) {
                                     return RpcResponse::Error {
                                         message: format!("保存 DPAPI 封装密钥失败: {err}"),
                                     };
                                 }
+                                wrapped_changed = true;
+                                clear_dirty_on_commit = true;
                             }
                             Err(err) => {
                                 return RpcResponse::Error {
@@ -1240,10 +1424,23 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                             message: format!("删除已禁用的 DPAPI 封装密钥失败: {err}"),
                         };
                     }
+                    wrapped_changed = true;
+                    clear_dirty_on_commit = true;
                 }
 
                 if let Err(e) = config.save(&shared.config_path) {
-                    return RpcResponse::Error { message: e.to_string() };
+                    let mut msg = format!("保存配置文件失败: {e}");
+                    if wrapped_changed
+                        && let Err(rb) =
+                            rollback_file(&shared.wrapped_key_path, prev_wrapped.as_deref())
+                    {
+                        error!(%rb, "failed to roll back DPAPI key after settings config save error");
+                        msg.push_str(&format!("（回滚 DPAPI 密钥失败: {rb}）"));
+                    }
+                    return RpcResponse::Error { message: msg };
+                }
+                if clear_dirty_on_commit {
+                    shared.dpapi_persist_dirty.store(false, Ordering::SeqCst);
                 }
                 *cur_cfg = config;
             }
@@ -1620,6 +1817,7 @@ mod tests {
             vault: Arc::new(Mutex::new(VaultState::Locked)),
             lock_generation: AtomicU64::new(0),
             cache_generation: AtomicU64::new(0),
+            dpapi_persist_dirty: AtomicBool::new(false),
             sync_op_lock: tokio::sync::Mutex::new(()),
             sync_status: Mutex::new(SyncStatusState {
                 last_sync_at: initial_sync_at,
@@ -1759,8 +1957,10 @@ mod tests {
             vault.unlock(
                 42,
                 "https://vault.bitwarden.com".into(),
+                "alice@example.com".into(),
                 dummy_key,
                 Zeroizing::new("tok".into()),
+                None,
                 vec![],
                 vec![],
                 vec![],
@@ -1820,6 +2020,660 @@ mod tests {
         std::fs::write(&f, b"new-content").unwrap();
         rollback_file(&f, Some(b"old-content")).unwrap();
         assert_eq!(std::fs::read(&f).unwrap(), b"old-content");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn read_mock_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_len = header_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        })
+        .await
+        .expect("timed out reading mock HTTP request")
+    }
+
+    async fn accept_with_timeout(
+        listener: &tokio::net::TcpListener,
+    ) -> tokio::net::TcpStream {
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("timed out accepting mock HTTP connection")
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn dpapi_session_bundle_backward_compatible_and_roundtrips_refresh_token() {
+        let user_key = UserSymmetricKey::from_bytes(&[0x42u8; 64]).unwrap();
+
+        // Legacy v0.2.0 bundle JSON without `refresh_token` field
+        let legacy_json = serde_json::json!({
+            "user_key_b64": B64.encode(*user_key.to_bytes()),
+            "access_token": "old-at",
+            "server_url": "https://vault.example.com",
+            "email": "alice@example.com"
+        });
+        let legacy = decode_session_bundle_json(legacy_json.to_string().as_bytes()).unwrap();
+        assert_eq!(legacy.access_token.as_str(), "old-at");
+        assert!(legacy.refresh_token.is_none());
+        assert_eq!(legacy.email, "alice@example.com");
+
+        // New bundle with `refresh_token` round-trips cleanly
+        let encoded = encode_session_bundle_json(
+            &user_key,
+            "at-1",
+            Some("rt-1"),
+            "https://vault.example.com",
+            "alice@example.com",
+        )
+        .unwrap();
+        let restored = decode_session_bundle_json(&encoded).unwrap();
+        assert_eq!(restored.access_token.as_str(), "at-1");
+        assert_eq!(
+            restored.refresh_token.as_deref().map(String::as_str),
+            Some("rt-1")
+        );
+
+        // Blank refresh_token normalizes to None
+        let blank = encode_session_bundle_json(
+            &user_key,
+            "at-2",
+            Some("   "),
+            "https://vault.example.com",
+            "alice@example.com",
+        )
+        .unwrap();
+        let restored_blank = decode_session_bundle_json(&blank).unwrap();
+        assert!(restored_blank.refresh_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn sync_auto_refreshes_on_401_and_persists_rotated_tokens() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = test_temp_dir("sync-401-refresh");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            // 1. Initial GET /api/sync with expired token -> 401
+            let mut s1 = accept_with_timeout(&listener).await;
+            let req1 = read_mock_http_request(&mut s1).await;
+            assert!(req1.starts_with("GET /api/sync HTTP/1.1"));
+            assert!(req1.to_lowercase().contains("authorization: bearer expired-tok"));
+            s1.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized",
+            )
+            .await
+            .unwrap();
+            let _ = s1.shutdown().await;
+
+            // 2. POST /identity/connect/token with refresh_token -> 200 with rotated tokens
+            let mut s2 = accept_with_timeout(&listener).await;
+            let req2 = read_mock_http_request(&mut s2).await;
+            assert!(req2.starts_with("POST /identity/connect/token HTTP/1.1"));
+            assert!(req2.contains("grant_type=refresh_token"));
+            assert!(req2.contains("refresh_token=rt-old"));
+            let body2 = r#"{"access_token":"fresh-tok","refresh_token":"rt-rotated"}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+            let _ = s2.shutdown().await;
+
+            // 3. Retried GET /api/sync with fresh token -> 200
+            let mut s3 = accept_with_timeout(&listener).await;
+            let req3 = read_mock_http_request(&mut s3).await;
+            assert!(req3.starts_with("GET /api/sync HTTP/1.1"));
+            assert!(req3.to_lowercase().contains("authorization: bearer fresh-tok"));
+            let body3 = r#"{"folders":[],"ciphers":[]}"#;
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body3}",
+                body3.len()
+            );
+            s3.write_all(resp3.as_bytes()).await.unwrap();
+            let _ = s3.shutdown().await;
+        });
+
+        let shared = make_test_shared(&dir);
+        {
+            let mut cfg = shared.config.lock().unwrap();
+            cfg.server_url = server_url.clone();
+            cfg.email = "alice@example.com".into();
+            cfg.dpapi_auto_recover = true;
+        }
+        let dummy_key = UserSymmetricKey::from_bytes(&[7u8; 64]).unwrap();
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                100,
+                server_url,
+                "alice@example.com".into(),
+                dummy_key,
+                Zeroizing::new("expired-tok".into()),
+                Some(Zeroizing::new("rt-old".into())),
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_rpc(shared.clone(), RpcRequest::Sync),
+        )
+        .await
+        .expect("sync timed out");
+        assert!(matches!(resp, RpcResponse::Ok { .. }), "expected Ok, got {resp:?}");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock server timed out")
+            .unwrap();
+
+        {
+            let vault = shared.vault.lock().unwrap();
+            assert_eq!(vault.access_token(), Some("fresh-tok"));
+            assert_eq!(vault.refresh_token(), Some("rt-rotated"));
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(!shared.dpapi_persist_dirty.load(Ordering::SeqCst));
+            let blob = std::fs::read(&shared.wrapped_key_path).unwrap();
+            let persisted = unprotect_session_bundle(&blob).unwrap();
+            assert_eq!(persisted.access_token.as_str(), "fresh-tok");
+            assert_eq!(
+                persisted.refresh_token.as_deref().map(String::as_str),
+                Some("rt-rotated")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            // On non-Windows DPAPI is unavailable, so dirty flag is set for retry tracking.
+            assert!(shared.dpapi_persist_dirty.load(Ordering::SeqCst));
+        }
+        assert!(!shared.status().last_sync_failed);
+        assert!(shared.status().last_sync_at.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_401_without_refresh_token_or_failed_refresh_returns_actionable_error() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = test_temp_dir("sync-401-errors");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            // Case 1: GET /api/sync -> 401 (no refresh_token on client)
+            let mut s1 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s1).await;
+            s1.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized",
+            )
+            .await
+            .unwrap();
+            let _ = s1.shutdown().await;
+
+            // Case 2: GET /api/sync -> 401, then POST /identity/connect/token -> 400 invalid_grant
+            let mut s2 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s2).await;
+            s2.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized",
+            )
+            .await
+            .unwrap();
+            let _ = s2.shutdown().await;
+
+            let mut s3 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s3).await;
+            let body3 = r#"{"error":"invalid_grant","error_description":"invalid_grant"}"#;
+            let resp3 = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body3}",
+                body3.len()
+            );
+            s3.write_all(resp3.as_bytes()).await.unwrap();
+            let _ = s3.shutdown().await;
+
+            // Case 3: GET /api/sync -> 401, then POST /identity/connect/token -> 503 transient error
+            let mut s4 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s4).await;
+            s4.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized",
+            )
+            .await
+            .unwrap();
+            let _ = s4.shutdown().await;
+
+            let mut s5 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s5).await;
+            s5.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nUnavailable",
+            )
+            .await
+            .unwrap();
+            let _ = s5.shutdown().await;
+
+            // Case 4: GET /api/sync -> 401, refresh succeeds (omitting refresh_token), retry -> 401
+            let mut s6 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s6).await;
+            s6.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized",
+            )
+            .await
+            .unwrap();
+            let _ = s6.shutdown().await;
+
+            let mut s7 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s7).await;
+            let body7 = r#"{"access_token":"still-rejected-tok"}"#;
+            let resp7 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body7}",
+                body7.len()
+            );
+            s7.write_all(resp7.as_bytes()).await.unwrap();
+            let _ = s7.shutdown().await;
+
+            let mut s8 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s8).await;
+            s8.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized",
+            )
+            .await
+            .unwrap();
+            let _ = s8.shutdown().await;
+        });
+
+        let shared = make_test_shared(&dir);
+        let dummy_key = UserSymmetricKey::from_bytes(&[9u8; 64]).unwrap();
+
+        // Case 1: missing refresh_token (upgraded from v0.2.0)
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                200,
+                server_url.clone(),
+                "alice@example.com".into(),
+                dummy_key.clone(),
+                Zeroizing::new("expired-tok".into()),
+                None,
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+        let resp1 = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_rpc(shared.clone(), RpcRequest::Sync),
+        )
+        .await
+        .expect("case 1 sync timed out");
+        assert!(
+            matches!(resp1, RpcResponse::SyncError { ref message, sync_revision, relogin_required } if sync_revision > 0 && relogin_required && message.contains("缺少刷新令牌")),
+            "expected missing refresh_token error, got {resp1:?}"
+        );
+        assert!(shared.status().last_sync_failed);
+
+        // Case 2: refresh_token permanently rejected by server (invalid_grant)
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                201,
+                server_url.clone(),
+                "alice@example.com".into(),
+                dummy_key.clone(),
+                Zeroizing::new("expired-tok".into()),
+                Some(Zeroizing::new("rt-bad".into())),
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+        let resp2 = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_rpc(shared.clone(), RpcRequest::Sync),
+        )
+        .await
+        .expect("case 2 sync timed out");
+        assert!(
+            matches!(resp2, RpcResponse::SyncError { ref message, sync_revision, relogin_required } if sync_revision > 1 && relogin_required && message.contains("刷新令牌已失效") && message.contains("invalid_grant")),
+            "expected refresh rejection error, got {resp2:?}"
+        );
+        assert!(shared.status().last_sync_failed);
+
+        // Case 3: transient 503 during refresh -> relogin_required == false
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                202,
+                server_url.clone(),
+                "alice@example.com".into(),
+                dummy_key.clone(),
+                Zeroizing::new("expired-tok".into()),
+                Some(Zeroizing::new("rt-keep".into())),
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+        let resp3 = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_rpc(shared.clone(), RpcRequest::Sync),
+        )
+        .await
+        .expect("case 3 sync timed out");
+        assert!(
+            matches!(resp3, RpcResponse::SyncError { ref message, relogin_required, .. } if !relogin_required && message.contains("HTTP 503")),
+            "expected HTTP 503 error without relogin_required, got {resp3:?}"
+        );
+
+        // Case 4: refresh omits refresh_token (preserves existing rt) and retry still returns 401
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                203,
+                server_url,
+                "alice@example.com".into(),
+                dummy_key,
+                Zeroizing::new("expired-tok".into()),
+                Some(Zeroizing::new("rt-preserved".into())),
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+        let resp4 = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_rpc(shared.clone(), RpcRequest::Sync),
+        )
+        .await
+        .expect("case 4 sync timed out");
+        assert!(
+            matches!(resp4, RpcResponse::SyncError { ref message, relogin_required, .. } if relogin_required && message.contains("刷新令牌后同步仍被拒绝")),
+            "expected post-refresh 401 error, got {resp4:?}"
+        );
+        {
+            let vault = shared.vault.lock().unwrap();
+            assert_eq!(vault.access_token(), Some("still-rejected-tok"));
+            assert_eq!(vault.refresh_token(), Some("rt-preserved"));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock server timed out")
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_cache_during_token_refresh_preserves_rotated_token_and_aborts_cache_write() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = test_temp_dir("clear-cache-during-refresh");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let (refresh_arrived_tx, refresh_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (proceed_refresh_tx, proceed_refresh_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // 1. GET /api/sync -> 401
+            let mut s1 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s1).await;
+            s1.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized",
+            )
+            .await
+            .unwrap();
+            let _ = s1.shutdown().await;
+
+            // 2. POST /identity/connect/token -> pause until ClearCache runs, then return RT2
+            let mut s2 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s2).await;
+            let _ = refresh_arrived_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), proceed_refresh_rx).await;
+            let body2 = r#"{"access_token":"at-2","refresh_token":"rt-2"}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+            let _ = s2.shutdown().await;
+        });
+
+        let shared = make_test_shared(&dir);
+        let dummy_key = UserSymmetricKey::from_bytes(&[5u8; 64]).unwrap();
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                300,
+                server_url,
+                "alice@example.com".into(),
+                dummy_key,
+                Zeroizing::new("at-1".into()),
+                Some(Zeroizing::new("rt-1".into())),
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+
+        let sync_task = tokio::spawn(handle_rpc(shared.clone(), RpcRequest::Sync));
+        tokio::time::timeout(Duration::from_secs(5), refresh_arrived_rx)
+            .await
+            .expect("refresh request never arrived")
+            .unwrap();
+
+        // User clears cache while refresh is in flight
+        let clear_resp = handle_rpc(shared.clone(), RpcRequest::ClearCache).await;
+        assert!(matches!(clear_resp, RpcResponse::Ok { .. }));
+        let _ = proceed_refresh_tx.send(());
+
+        let sync_resp = tokio::time::timeout(Duration::from_secs(5), sync_task)
+            .await
+            .expect("sync task timed out")
+            .unwrap();
+        assert!(
+            matches!(sync_resp, RpcResponse::Error { ref message } if message.contains("已保留新令牌")),
+            "expected preserved-token cancel response, got {sync_resp:?}"
+        );
+
+        // Rotated token RT2 MUST be preserved in memory, and cache file must NOT be written
+        {
+            let vault = shared.vault.lock().unwrap();
+            assert_eq!(vault.access_token(), Some("at-2"));
+            assert_eq!(vault.refresh_token(), Some("rt-2"));
+        }
+        assert!(!shared.vault_cache_path.exists());
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock server timed out")
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lock_during_initial_401_prevents_orphaned_refresh_request() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = test_temp_dir("lock-before-refresh");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let (sync_arrived_tx, sync_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (send_401_tx, send_401_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut s1 = accept_with_timeout(&listener).await;
+            let _ = read_mock_http_request(&mut s1).await;
+            let _ = sync_arrived_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), send_401_rx).await;
+            s1.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized",
+            )
+            .await
+            .unwrap();
+            let _ = s1.shutdown().await;
+
+            // Verify NO refresh request arrives after lock
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                    .await
+                    .is_err(),
+                "refresh endpoint must not be called after vault was locked"
+            );
+        });
+
+        let shared = make_test_shared(&dir);
+        let dummy_key = UserSymmetricKey::from_bytes(&[6u8; 64]).unwrap();
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                400,
+                server_url,
+                "alice@example.com".into(),
+                dummy_key,
+                Zeroizing::new("at-1".into()),
+                Some(Zeroizing::new("rt-1".into())),
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+
+        let sync_task = tokio::spawn(handle_rpc(shared.clone(), RpcRequest::Sync));
+        tokio::time::timeout(Duration::from_secs(5), sync_arrived_rx)
+            .await
+            .expect("sync request never arrived")
+            .unwrap();
+
+        // Lock vault while first /api/sync is in flight
+        shared.lock_vault("test_lock");
+        let _ = send_401_tx.send(());
+
+        let sync_resp = tokio::time::timeout(Duration::from_secs(5), sync_task)
+            .await
+            .expect("sync task timed out")
+            .unwrap();
+        assert!(
+            matches!(sync_resp, RpcResponse::Error { ref message } if message.contains("已取消刷新令牌")),
+            "expected cancelled refresh response, got {sync_resp:?}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock server timed out")
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_settings_rolls_back_dpapi_file_and_dirty_flag_when_config_save_fails() {
+        let dir = test_temp_dir("settings-rollback");
+        let shared = make_test_shared(&dir);
+        std::fs::write(&shared.wrapped_key_path, b"existing-dpapi-blob").unwrap();
+        shared.dpapi_persist_dirty.store(true, Ordering::SeqCst);
+
+        // Point config_path to an existing directory so config.save() deterministically fails.
+        let bad_cfg_dir = dir.join("config-as-dir");
+        std::fs::create_dir_all(&bad_cfg_dir).unwrap();
+        let shared = Arc::new(DaemonShared {
+            config: Mutex::new(VkeyConfig {
+                server_url: "https://vault.example.com".into(),
+                email: "alice@example.com".into(),
+                windows_hello_enabled: true,
+                dpapi_auto_recover: true,
+                ..VkeyConfig::default()
+            }),
+            config_path: bad_cfg_dir,
+            wrapped_key_path: shared.wrapped_key_path.clone(),
+            vault_cache_path: shared.vault_cache_path.clone(),
+            ipc_token: Zeroizing::new("test-token".into()),
+            vault: shared.vault.clone(),
+            lock_generation: AtomicU64::new(0),
+            cache_generation: AtomicU64::new(0),
+            dpapi_persist_dirty: AtomicBool::new(true),
+            sync_op_lock: tokio::sync::Mutex::new(()),
+            sync_status: Mutex::new(SyncStatusState::default()),
+            lock_policy: Mutex::new(LockPolicy::new(
+                vkey_core::LockTimeout::Never,
+                Instant::now(),
+            )),
+            agent_pipe_status: Mutex::new(AgentPipeStatus::Listening {
+                pipe_name: "test".into(),
+            }),
+            update_info: Mutex::new(UpdateInfo {
+                current_version: CURRENT_VERSION.to_string(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            }),
+            pending_manifest: Mutex::new(None),
+            staged_update: Mutex::new(None),
+            shutdown: Notify::new(),
+        });
+
+        let mut next_cfg = shared.config_snapshot();
+        next_cfg.windows_hello_enabled = false;
+        next_cfg.dpapi_auto_recover = false;
+
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_rpc(shared.clone(), RpcRequest::UpdateSettings { config: next_cfg }),
+        )
+        .await
+        .expect("update settings timed out");
+        assert!(matches!(resp, RpcResponse::Error { .. }));
+        // DPAPI file must be restored and dirty flag must NOT be cleared on failed config commit.
+        assert_eq!(
+            std::fs::read(&shared.wrapped_key_path).unwrap(),
+            b"existing-dpapi-blob"
+        );
+        assert!(shared.dpapi_persist_dirty.load(Ordering::SeqCst));
+
+        // Disabling recovery via helper clears dirty flag when recovery is disabled.
+        let mut disabled_cfg = shared.config_snapshot();
+        disabled_cfg.windows_hello_enabled = false;
+        disabled_cfg.dpapi_auto_recover = false;
+        let vault = shared.vault.lock().unwrap();
+        assert!(shared.try_persist_session_bundle_locked(&vault, &disabled_cfg));
+        assert!(!shared.dpapi_persist_dirty.load(Ordering::SeqCst));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

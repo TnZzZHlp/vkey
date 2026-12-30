@@ -1,6 +1,6 @@
 ; Inno Setup user-level installer for vkey (%LOCALAPPDATA%, no UAC required)
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\dist\vkey.exe"

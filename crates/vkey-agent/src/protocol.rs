@@ -284,8 +284,10 @@ mod tests {
         state.unlock(
             1,
             "https://vault.bitwarden.com".into(),
+            "alice@example.com".into(),
             UserSymmetricKey::from_bytes(&[1u8; 64]).unwrap(),
             Zeroizing::new("tok".into()),
+            None,
             Vec::new(),
             Vec::new(),
             vec![entry],

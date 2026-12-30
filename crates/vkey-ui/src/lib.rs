@@ -408,6 +408,14 @@ impl UiState {
         if self.status.is_none() || st.sync_revision != self.last_seen_sync_revision {
             self.last_seen_sync_revision = st.sync_revision;
             self.last_sync_error = st.last_sync_failed;
+            if !st.last_sync_failed
+                && self
+                    .banner
+                    .as_ref()
+                    .is_some_and(|(is_err, msg)| *is_err && is_sync_relogin_guidance(msg))
+            {
+                self.banner = None;
+            }
         }
         self.status = Some(st);
     }
@@ -776,12 +784,37 @@ impl UiState {
             AsyncRpcKind::Sync => match ev.result {
                 Ok(RpcResponse::Ok { .. }) => {
                     self.last_sync_error = false;
+                    if self
+                        .banner
+                        .as_ref()
+                        .is_some_and(|(is_err, msg)| *is_err && is_sync_relogin_guidance(msg))
+                    {
+                        self.banner = None;
+                    }
                     self.refresh_from_daemon();
                 }
+                Ok(RpcResponse::SyncError {
+                    message,
+                    sync_revision,
+                    relogin_required,
+                }) => {
+                    // Compare the daemon-assigned sync_revision directly against the latest
+                    // observed revision so an intervening earlier tray sync success can never
+                    // suppress a newer UI sync failure, while a strictly newer tray sync success
+                    // still suppresses a stale failure.
+                    if sync_revision >= self.last_seen_sync_revision {
+                        self.last_seen_sync_revision = sync_revision;
+                        self.last_sync_error = true;
+                        if relogin_required {
+                            self.banner = Some((true, message));
+                        }
+                    }
+                }
                 Ok(RpcResponse::Error { .. }) | Err(_) | Ok(_) => {
-                    // Only surface this failure if no newer daemon sync revision (e.g. tray sync)
-                    // has already superseded the revision observed when this sync started.
-                    if self.last_seen_sync_revision == self.pending_sync_base_revision {
+                    let superseded_by_success = self.last_seen_sync_revision
+                        != self.pending_sync_base_revision
+                        && !self.last_sync_error;
+                    if !superseded_by_success {
                         self.last_sync_error = true;
                     }
                 }
@@ -996,6 +1029,10 @@ fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn is_sync_relogin_guidance(msg: &str) -> bool {
+    msg.contains("登录会话已过期") && msg.contains("重新登录")
 }
 
 pub(crate) const fn relative_sync_time(last_sync_at: u64, now_secs: u64) -> RelativeSyncTime {
@@ -1844,7 +1881,7 @@ mod tests {
             ("正在同步…".to_string(), p.warning)
         );
 
-        // 3. Sync failure -> red error dot, NO external banner
+        // 3. Sync failure -> red error dot, NO external banner for ordinary network error
         let gen_err = st.rpc_generation;
         st.handle_async_rpc_event(AsyncRpcEvent {
             generation: gen_err,
@@ -1860,34 +1897,76 @@ mod tests {
             ("同步失败".to_string(), p.error)
         );
 
-        // 4. Tray sync succeeds in background (sync_revision advances, last_sync_failed = false)
-        // -> clears UI last_sync_error and shows relative timestamp with green secondary dot.
+        // 3b. Intervening earlier tray sync succeeds (rev 1) before queued UI sync fails (rev 2):
+        // SyncError with rev 2 >= last_seen_sync_revision (1) MUST still surface re-login banner.
+        st.pending_sync_base_revision = 0;
+        let mut earlier_tray_ok = st.status.clone().unwrap();
+        earlier_tray_ok.last_sync_at = Some(base_ts);
+        earlier_tray_ok.last_sync_failed = false;
+        earlier_tray_ok.sync_revision = 1;
+        st.apply_daemon_status(earlier_tray_ok);
+        let gen_relogin = st.rpc_generation;
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: gen_relogin,
+            kind: AsyncRpcKind::Sync,
+            result: Ok(RpcResponse::SyncError {
+                message: "登录会话已过期（401），当前本地会话缺少刷新令牌，请锁定后使用主密码重新登录以启用自动续期".into(),
+                sync_revision: 2,
+                relogin_required: true,
+            }),
+        });
+        assert!(st.last_sync_error);
+        assert_eq!(st.last_seen_sync_revision, 2);
+        assert!(matches!(
+            st.banner,
+            Some((true, ref msg)) if msg.contains("登录会话已过期") && msg.contains("重新登录")
+        ));
+
+        // 4. Newer tray sync succeeds in background (sync_revision = 3, last_sync_failed = false)
+        // -> clears UI last_sync_error AND clears stale re-login banner, showing green dot.
         let mut updated = st.status.clone().unwrap();
         updated.last_sync_at = Some(base_ts);
         updated.last_sync_failed = false;
-        updated.sync_revision = 1;
+        updated.sync_revision = 3;
         st.apply_daemon_status(updated);
         assert!(!st.last_sync_error);
+        assert!(st.banner.is_none());
         assert_eq!(
             st.sync_pill_content_at(&p, base_ts + 30),
             ("上次同步 刚刚".to_string(), p.secondary)
         );
 
-        // 5. Out-of-order stale UI sync failure does NOT overwrite newer tray sync success
-        st.pending_sync_base_revision = 0;
+        // 5. Out-of-order stale UI SyncError (rev 2 < 3) does NOT overwrite newer tray sync success
         let stale_err_gen = st.rpc_generation;
         st.handle_async_rpc_event(AsyncRpcEvent {
             generation: stale_err_gen,
             kind: AsyncRpcKind::Sync,
-            result: Ok(RpcResponse::Error {
-                message: "stale failure".into(),
+            result: Ok(RpcResponse::SyncError {
+                message: "登录会话已过期（401），请锁定后使用主密码重新登录".into(),
+                sync_revision: 2,
+                relogin_required: true,
             }),
         });
         assert!(!st.last_sync_error);
+        assert!(st.banner.is_none());
         assert_eq!(
             st.sync_pill_content_at(&p, base_ts + 30),
             ("上次同步 刚刚".to_string(), p.secondary)
         );
+
+        // 5b. Non-relogin SyncError (relogin_required == false) NEVER displays raw message in banner
+        let non_relogin_gen = st.rpc_generation;
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: non_relogin_gen,
+            kind: AsyncRpcKind::Sync,
+            result: Ok(RpcResponse::SyncError {
+                message: "登录会话已过期 重新登录 spoofed server error".into(),
+                sync_revision: 4,
+                relogin_required: false,
+            }),
+        });
+        assert!(st.last_sync_error);
+        assert!(st.banner.is_none());
 
         // 6. Missing ctl_pipe on sync clears stale banner and marks sync error
         st.ctl_pipe = None;

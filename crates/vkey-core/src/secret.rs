@@ -145,8 +145,11 @@ pub enum VaultState {
         session_id: u64,
         /// Server URL that issued `access_token`; Sync always binds to this server.
         server_url: String,
+        /// Account email bound to this unlocked session.
+        email: String,
         user_key: UserSymmetricKey,
         access_token: Zeroizing<String>,
+        refresh_token: Option<Zeroizing<String>>,
         folders: Vec<VaultFolder>,
         items: Vec<VaultItem>,
         keys: Vec<SshKeyEntry>,
@@ -172,18 +175,28 @@ impl VaultState {
         }
     }
 
+    pub fn session_email(&self) -> Option<&str> {
+        match self {
+            Self::Locked => None,
+            Self::Unlocked { email, .. } => Some(email.as_str()),
+        }
+    }
+
     /// Immediately drops and zeroizes all decrypted user symmetric keys, access tokens,
     /// vault items (passwords, TOTP, cards, notes), and SSH private keys.
     pub fn lock(&mut self) {
         *self = Self::Locked;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn unlock(
         &mut self,
         session_id: u64,
         server_url: String,
+        email: String,
         user_key: UserSymmetricKey,
         access_token: Zeroizing<String>,
+        refresh_token: Option<Zeroizing<String>>,
         folders: Vec<VaultFolder>,
         items: Vec<VaultItem>,
         keys: Vec<SshKeyEntry>,
@@ -191,8 +204,10 @@ impl VaultState {
         *self = Self::Unlocked {
             session_id,
             server_url,
+            email,
             user_key,
             access_token,
+            refresh_token,
             folders,
             items,
             keys,
@@ -240,6 +255,38 @@ impl VaultState {
             Self::Locked => None,
             Self::Unlocked { access_token, .. } => Some(access_token.as_str()),
         }
+    }
+
+    pub fn refresh_token(&self) -> Option<&str> {
+        match self {
+            Self::Locked => None,
+            Self::Unlocked { refresh_token, .. } => refresh_token.as_deref().map(String::as_str),
+        }
+    }
+
+    /// Updates session tokens only if the active session matches `expected_session_id`.
+    /// When `new_refresh_token` is `None`, preserves the existing refresh token.
+    pub fn update_tokens_for_session(
+        &mut self,
+        expected_session_id: u64,
+        new_access_token: Zeroizing<String>,
+        new_refresh_token: Option<Zeroizing<String>>,
+    ) -> bool {
+        if let Self::Unlocked {
+            session_id,
+            access_token,
+            refresh_token,
+            ..
+        } = self
+            && *session_id == expected_session_id
+        {
+            *access_token = new_access_token;
+            if let Some(rt) = new_refresh_token {
+                *refresh_token = Some(rt);
+            }
+            return true;
+        }
+        false
     }
 
     /// Replaces vault data only if the active session matches `expected_session_id`.

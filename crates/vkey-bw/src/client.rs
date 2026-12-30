@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 use vkey_core::{SshKeyEntry, UserSymmetricKey, VaultFolder, VaultItem, VaultItemKind};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Bitwarden cipher item type for SSH Keys (`type == 5`).
 pub const CIPHER_TYPE_SSH_KEY: u8 = 5;
@@ -24,6 +24,8 @@ pub enum BitwardenError {
     Crypto(#[from] CryptoError),
     #[error("server returned error ({status}): {message}")]
     Server { status: u16, message: String },
+    #[error("refresh token rejected ({status}): {message}")]
+    RefreshTokenRejected { status: u16, message: String },
     #[error("invalid decrypted user key length (expected 64 bytes)")]
     InvalidUserKeyLength,
     #[error("two-factor authentication required (providers: {providers:?})")]
@@ -93,11 +95,25 @@ impl ServerEndpoints {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct TokenSuccessResponse {
     access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
     #[serde(rename = "Key")]
     key: String,
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct RefreshTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct RefreshErrorResponse {
+    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -230,11 +246,84 @@ pub struct RawSshKey {
 
 pub struct LoginOutcome {
     pub access_token: Zeroizing<String>,
+    pub refresh_token: Option<Zeroizing<String>>,
     pub user_key: UserSymmetricKey,
+}
+
+pub struct RefreshTokenOutcome {
+    pub access_token: Zeroizing<String>,
+    pub refresh_token: Option<Zeroizing<String>>,
+}
+
+fn sanitize_error_message(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "服务端未返回错误详情".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") || lower.contains("<body") {
+        return "服务端返回非 JSON 错误页面".to_string();
+    }
+    const MAX_CHARS: usize = 200;
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_CHARS)
+        .collect();
+    if trimmed.chars().count() > MAX_CHARS {
+        format!("{cleaned}…")
+    } else {
+        cleaned
+    }
+}
+
+fn map_refresh_error(status: u16, error_code: Option<&str>) -> BitwardenError {
+    if matches!(status, 400 | 401 | 403)
+        && let Some(code) = error_code.map(|c| c.trim().to_ascii_lowercase())
+    {
+        match code.as_str() {
+            "invalid_grant" => {
+                return BitwardenError::RefreshTokenRejected {
+                    status,
+                    message: "刷新令牌已失效或已被撤销 (invalid_grant)".to_string(),
+                };
+            }
+            "invalid_token" => {
+                return BitwardenError::RefreshTokenRejected {
+                    status,
+                    message: "刷新令牌无效 (invalid_token)".to_string(),
+                };
+            }
+            "invalid_client" | "unauthorized_client" => {
+                return BitwardenError::Server {
+                    status,
+                    message: "客户端 OAuth2 配置被服务端拒绝，请检查服务器兼容性".to_string(),
+                };
+            }
+            "access_denied" => {
+                return BitwardenError::Server {
+                    status,
+                    message: "服务端拒绝刷新访问令牌请求 (access_denied)".to_string(),
+                };
+            }
+            _ => {}
+        }
+    }
+    if status == 401 {
+        return BitwardenError::Server {
+            status,
+            message: "令牌刷新请求被认证网关拒绝（HTTP 401）".to_string(),
+        };
+    }
+    BitwardenError::Server {
+        status,
+        message: format!("令牌刷新请求失败（HTTP {status}）"),
+    }
 }
 
 pub struct BitwardenClient {
     http: Client,
+    identity_http: Client,
     endpoints: ServerEndpoints,
 }
 
@@ -251,7 +340,7 @@ impl BitwardenClient {
         );
         let http = Client::builder()
             .user_agent("Bitwarden_Desktop/2025.12.0 (Windows; vkey/0.1.0)")
-            .default_headers(headers)
+            .default_headers(headers.clone())
             .redirect(redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
@@ -264,18 +353,35 @@ impl BitwardenClient {
                     && attempt.url().scheme() != "https"
                 {
                     attempt.error("redirect blocked: HTTPS downgrade prohibited")
+                } else if attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|orig| orig.origin() != attempt.url().origin())
+                {
+                    attempt.error("redirect blocked: cross-origin redirect prohibited")
                 } else {
                     attempt.follow()
                 }
             }))
             .build()?;
-        Ok(Self { http, endpoints })
+        // Never follow redirects on identity/token endpoints to prevent POSTing master password
+        // hashes or long-lived refresh tokens to an untrusted redirect target.
+        let identity_http = Client::builder()
+            .user_agent("Bitwarden_Desktop/2025.12.0 (Windows; vkey/0.1.0)")
+            .default_headers(headers)
+            .redirect(redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            http,
+            identity_http,
+            endpoints,
+        })
     }
 
     pub async fn prelogin(&self, email: &str) -> Result<KdfConfig, BitwardenError> {
         let url = format!("{}/accounts/prelogin", self.endpoints.identity_base);
         let resp = self
-            .http
+            .identity_http
             .post(&url)
             .json(&serde_json::json!({ "email": email.trim() }))
             .send()
@@ -341,7 +447,7 @@ impl BitwardenClient {
 
         let form_refs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let resp = self
-            .http
+            .identity_http
             .post(&url)
             .header("Auth-Email", auth_email_hdr)
             .form(&form_refs)
@@ -351,6 +457,13 @@ impl BitwardenClient {
         drop(form);
 
         let status = resp.status();
+        let status_u16 = status.as_u16();
+        if status.is_redirection() {
+            return Err(BitwardenError::Server {
+                status: status_u16,
+                message: "登录请求被服务端重定向，已出于安全原因拒绝跟随".to_string(),
+            });
+        }
         let body = Zeroizing::new(resp.text().await?);
 
         if !status.is_success() {
@@ -369,32 +482,124 @@ impl BitwardenClient {
                         .collect();
                     return Err(BitwardenError::TwoFactorRequired { providers: list });
                 }
+                let message = err_resp
+                    .best_message()
+                    .map(|m| sanitize_error_message(&m))
+                    .unwrap_or_else(|| format!("登录失败（HTTP {status_u16}）"));
                 return Err(BitwardenError::Server {
-                    status: status.as_u16(),
-                    message: err_resp
-                        .best_message()
-                        .unwrap_or_else(|| body.to_string()),
+                    status: status_u16,
+                    message,
                 });
             }
             return Err(BitwardenError::Server {
-                status: status.as_u16(),
-                message: body.to_string(),
+                status: status_u16,
+                message: format!("登录失败（HTTP {status_u16}）"),
             });
         }
 
-        let token_resp: TokenSuccessResponse =
+        let mut token_resp: TokenSuccessResponse =
             serde_json::from_str(&body).map_err(|e| BitwardenError::Server {
-                status: status.as_u16(),
-                message: format!("invalid token response JSON: {e}"),
+                status: status_u16,
+                message: format!(
+                    "登录响应 JSON 格式无效 (line {}, col {})",
+                    e.line(),
+                    e.column()
+                ),
             })?;
 
         let raw_user_key = decrypt_enc_string(&token_resp.key, &stretched_key)?;
         let user_key = UserSymmetricKey::from_bytes(&raw_user_key)
             .ok_or(BitwardenError::InvalidUserKeyLength)?;
 
+        let access_token = Zeroizing::new(std::mem::take(&mut token_resp.access_token));
+        let refresh_token = token_resp
+            .refresh_token
+            .take()
+            .map(Zeroizing::new)
+            .filter(|rt| !rt.trim().is_empty());
+
         Ok(LoginOutcome {
-            access_token: Zeroizing::new(token_resp.access_token),
+            access_token,
+            refresh_token,
             user_key,
+        })
+    }
+
+    /// Exchanges a long-lived `refresh_token` for a fresh short-lived `access_token`
+    /// via `POST /identity/connect/token` (`grant_type=refresh_token`).
+    pub async fn refresh_access_token(
+        &self,
+        refresh_token: &str,
+    ) -> Result<RefreshTokenOutcome, BitwardenError> {
+        if refresh_token.trim().is_empty() {
+            return Err(BitwardenError::RefreshTokenRejected {
+                status: 400,
+                message: "缺少有效的 refresh_token".to_string(),
+            });
+        }
+
+        let url = format!("{}/connect/token", self.endpoints.identity_base);
+        let form: [(&str, Zeroizing<String>); 3] = [
+            ("grant_type", Zeroizing::new("refresh_token".to_string())),
+            ("client_id", Zeroizing::new("desktop".to_string())),
+            ("refresh_token", Zeroizing::new(refresh_token.to_string())),
+        ];
+        let form_refs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+        let resp = self
+            .identity_http
+            .post(&url)
+            .form(&form_refs)
+            .send()
+            .await?;
+        drop(form_refs);
+        drop(form);
+
+        let status = resp.status();
+        let status_u16 = status.as_u16();
+        if status.is_redirection() {
+            return Err(BitwardenError::Server {
+                status: status_u16,
+                message: "令牌刷新请求被服务端重定向，已出于安全原因拒绝跟随".to_string(),
+            });
+        }
+
+        let body = Zeroizing::new(resp.text().await?);
+
+        if !status.is_success() {
+            let err_code = serde_json::from_str::<RefreshErrorResponse>(&body)
+                .ok()
+                .and_then(|r| r.error.clone());
+            return Err(map_refresh_error(status_u16, err_code.as_deref()));
+        }
+
+        let mut token_resp: RefreshTokenResponse =
+            serde_json::from_str(&body).map_err(|e| BitwardenError::Server {
+                status: status_u16,
+                message: format!(
+                    "刷新令牌响应 JSON 格式无效 (line {}, col {})",
+                    e.line(),
+                    e.column()
+                ),
+            })?;
+
+        if token_resp.access_token.trim().is_empty() {
+            return Err(BitwardenError::Server {
+                status: status_u16,
+                message: "refresh token response returned empty access_token".to_string(),
+            });
+        }
+
+        let access_token = Zeroizing::new(std::mem::take(&mut token_resp.access_token));
+        let next_refresh_token = token_resp
+            .refresh_token
+            .take()
+            .map(Zeroizing::new)
+            .filter(|rt| !rt.trim().is_empty());
+
+        Ok(RefreshTokenOutcome {
+            access_token,
+            refresh_token: next_refresh_token,
         })
     }
 
@@ -755,6 +960,206 @@ mod tests {
         let item_entries = extract_ssh_keys(item_sync, &key);
         assert_eq!(item_entries.len(), 1);
         assert_eq!(item_entries[0].name, "Item-Keyed Ed25519");
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_len = header_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            String::from_utf8_lossy(&buf).to_string()
+        })
+        .await
+        .expect("timed out reading mock HTTP request")
+    }
+
+    #[tokio::test]
+    async fn refresh_access_token_exchanges_form_and_handles_rotation_and_errors() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                for _ in 0..7 {
+                    let (mut stream, _) =
+                        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                            .await
+                            .expect("timed out accepting mock connection")
+                            .unwrap();
+                    let req = read_http_request(&mut stream).await;
+                    assert!(req.starts_with("POST /identity/connect/token HTTP/1.1"));
+                    let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    assert!(body.contains("grant_type=refresh_token"));
+                    assert!(body.contains("client_id=desktop"));
+
+                    let resp = if body.contains("refresh_token=rt-rotate") {
+                        let resp_body =
+                            r#"{"access_token":"at-new-1","refresh_token":"rt-new-2","token_type":"Bearer"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        )
+                    } else if body.contains("refresh_token=rt-keep") {
+                        let resp_body = r#"{"access_token":"at-new-2","token_type":"Bearer"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        )
+                    } else if body.contains("refresh_token=rt-revoked") {
+                        let resp_body =
+                            r#"{"error":"invalid_grant","error_description":"Rejected refresh_token=SECRET_SHOULD_NOT_LEAK"}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        )
+                    } else if body.contains("refresh_token=rt-proxy-401") {
+                        let resp_body = "<!DOCTYPE html><html><body>Proxy Auth Required</body></html>";
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        )
+                    } else if body.contains("refresh_token=rt-503") {
+                        let resp_body = "<!DOCTYPE html><html><body>503 Bad Gateway</body></html>";
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        )
+                    } else if body.contains("refresh_token=rt-bad-json") {
+                        let resp_body = r#"{"access_token":["SECRET_ARRAY_VAL"],"refresh_token":"rt-secret"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let client = BitwardenClient::new(&format!("http://{addr}")).unwrap();
+
+            // Empty refresh_token fails fast without network call.
+            assert!(matches!(
+                client.refresh_access_token("   ").await,
+                Err(BitwardenError::RefreshTokenRejected { status: 400, .. })
+            ));
+
+            // 1. Rotated refresh_token returned
+            let out1 = client.refresh_access_token("rt-rotate").await.unwrap();
+            assert_eq!(out1.access_token.as_str(), "at-new-1");
+            assert_eq!(
+                out1.refresh_token.as_deref().map(String::as_str),
+                Some("rt-new-2")
+            );
+
+            // 2. Server omits refresh_token -> None (caller preserves existing token)
+            let out2 = client.refresh_access_token("rt-keep").await.unwrap();
+            assert_eq!(out2.access_token.as_str(), "at-new-2");
+            assert!(out2.refresh_token.is_none());
+
+            // 3. Revoked token -> RefreshTokenRejected 400 with controlled message (never leaks raw body)
+            let err = client.refresh_access_token("rt-revoked").await.err().unwrap();
+            match err {
+                BitwardenError::RefreshTokenRejected { status, message } => {
+                    assert_eq!(status, 400);
+                    assert!(message.contains("invalid_grant"));
+                    assert!(!message.contains("SECRET_SHOULD_NOT_LEAK"));
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+
+            // 4. Non-OAuth2 proxy 401 -> Server 401 (NOT RefreshTokenRejected)
+            let err401 = client
+                .refresh_access_token("rt-proxy-401")
+                .await
+                .err()
+                .unwrap();
+            match err401 {
+                BitwardenError::Server { status, message } => {
+                    assert_eq!(status, 401);
+                    assert!(!message.contains("<html>"));
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+
+            // 5. Transient 503 HTML page -> Server 503 (NOT RefreshTokenRejected) and no HTML leak
+            let err503 = client.refresh_access_token("rt-503").await.err().unwrap();
+            match err503 {
+                BitwardenError::Server { status, message } => {
+                    assert_eq!(status, 503);
+                    assert!(!message.contains("<html>"));
+                    assert!(message.contains("503"));
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+
+            // 6. Malformed 200 JSON must return exact controlled format with no serde diagnostics
+            let err_bad_json = client
+                .refresh_access_token("rt-bad-json")
+                .await
+                .err()
+                .unwrap();
+            match err_bad_json {
+                BitwardenError::Server { status, message } => {
+                    assert_eq!(status, 200);
+                    assert_eq!(
+                        message,
+                        "刷新令牌响应 JSON 格式无效 (line 1, col 16)"
+                    );
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+
+            // 7. 307 cross-origin redirect -> rejected without following
+            let err307 = client
+                .refresh_access_token("rt-redirect")
+                .await
+                .err()
+                .unwrap();
+            match err307 {
+                BitwardenError::Server { status, message } => {
+                    assert_eq!(status, 307);
+                    assert!(message.contains("重定向"));
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+
+            server.await.unwrap();
+        })
+        .await
+        .expect("refresh_access_token test timed out");
     }
 
     mod rand_core_compat {

@@ -236,6 +236,12 @@ pub enum RpcResponse {
     Update(UpdateInfo),
     Ok { message: String },
     TwoFactorRequired { providers: Vec<String> },
+    SyncError {
+        message: String,
+        sync_revision: u64,
+        #[serde(default)]
+        relogin_required: bool,
+    },
     Error { message: String },
 }
 
