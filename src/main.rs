@@ -1,7 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use tracing::info;
-use vkey_win::startup::{cleanup_old_executable, try_acquire_single_instance};
+use tracing::{error, info, warn};
+use vkey_win::startup::{
+    UI_WINDOW_TITLE, UiInstanceOutcome, acquire_or_focus_ui_instance, cleanup_old_executable,
+    try_acquire_single_instance,
+};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -16,8 +19,31 @@ fn main() {
     let is_minimized = args.iter().any(|a| a == "--minimized" || a == "--background");
     let is_after_update = args.iter().any(|a| a == "--after-update");
 
-    // On-demand GPU UI process: exits immediately when the window is closed.
+    // On-demand GPU UI process: enforce single-instance UI and exit when the window closes.
     if is_ui {
+        let _ui_guard = match acquire_or_focus_ui_instance(UI_WINDOW_TITLE) {
+            Ok(UiInstanceOutcome::Acquired(g)) => g,
+            Ok(UiInstanceOutcome::FocusedExisting) => {
+                info!("vkey-ui already running; focused existing window and exiting");
+                return;
+            }
+            Ok(UiInstanceOutcome::SignaledExisting) => {
+                info!(
+                    "vkey-ui already running; signaled existing window (foreground locked) and exiting"
+                );
+                return;
+            }
+            Ok(UiInstanceOutcome::TimedOutWithoutWindow) => {
+                warn!(
+                    "vkey-ui mutex held across retries, but no verified window was found; exiting"
+                );
+                return;
+            }
+            Err(err) => {
+                error!(%err, "failed to acquire UI single-instance mutex");
+                return;
+            }
+        };
         vkey_ui::run();
         return;
     }

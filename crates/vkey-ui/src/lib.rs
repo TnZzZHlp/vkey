@@ -1152,7 +1152,7 @@ pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> 
 /// Launches the on-demand Rune GPU window; returns (and terminates `vkey-ui`) when the window closes.
 pub fn run() {
     let mut spec = AppSpec::<UiState>::new(
-        "VKey — Bitwarden & SSH Agent",
+        vkey_win::startup::UI_WINDOW_TITLE,
         (1040.0, 680.0),
         UiState::default,
         view,

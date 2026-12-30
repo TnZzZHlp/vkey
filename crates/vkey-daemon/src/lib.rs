@@ -369,8 +369,14 @@ fn generate_and_write_ipc_token(path: &PathBuf) -> Result<Zeroizing<String>, std
     Ok(token)
 }
 
-/// Spawns `vkey.exe --ui` as a separate on-demand GPU process.
+/// Focuses an existing verified `vkey-ui` window if open; otherwise spawns `vkey.exe --ui`
+/// as a separate on-demand GPU process.
 pub fn spawn_ui_process() {
+    match vkey_win::startup::focus_existing_ui_window(vkey_win::startup::UI_WINDOW_TITLE) {
+        vkey_win::startup::FocusOutcome::Focused
+        | vkey_win::startup::FocusOutcome::FoundButNotForeground => return,
+        vkey_win::startup::FocusOutcome::NotFound => {}
+    }
     match std::env::current_exe() {
         Ok(exe) => {
             if let Err(err) = Command::new(exe).arg("--ui").spawn() {
@@ -566,7 +572,7 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     // First-run onboarding: if not minimized and no email configured yet, open UI once.
     if !minimized && needs_onboarding {
-        spawn_ui_process();
+        let _ = tokio::task::spawn_blocking(spawn_ui_process);
     }
 
     info!(%ctl_pipe, ssh_pipe = %pipe_name, "vkey-daemon started (no GPU)");
@@ -580,7 +586,9 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
             }
             Some(cmd) = tray_rx.recv() => {
                 match cmd {
-                    TrayCommand::OpenUi => spawn_ui_process(),
+                    TrayCommand::OpenUi => {
+                        let _ = tokio::task::spawn_blocking(spawn_ui_process);
+                    }
                     TrayCommand::LockNow => {
                         if let Err(err) = shared.lock_vault_manual("tray_lock") {
                             warn!(%err, "failed to persist manual lock state from tray");
