@@ -1,19 +1,24 @@
 //! 1:1 Rune implementation of Stitch `screens/unlock-login/UnlockLogin.html`.
 
-use crate::UiState;
-use crate::components::{avatar_circle, brand_badge, divider_h, primary_btn, secondary_btn, status_dot};
+use crate::components::{
+    avatar_circle, brand_badge, divider_h, feedback_banner, primary_btn_opt, secondary_btn_opt,
+    status_dot,
+};
 use crate::icons::{self, ic};
 use crate::theme::{
     BODY_SM, GUTTER_LG, GUTTER_MD, GUTTER_SM, GUTTER_XL, GUTTER_XS, HEADLINE_LG, LABEL_LG,
     LABEL_SM, MONO_MD, MONO_SM, Palette, R_DEFAULT, R_FULL, R_LG, R_MD,
 };
+use crate::{AsyncRpcKind, UiState};
 use rune::tok::motion;
-use rune::{El, col, el, row, text, text_input};
+use rune::{El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 fn server_host_display(url: &str) -> String {
     url.trim()
         .trim_start_matches("https://")
         .trim_start_matches("http://")
+        .trim_start_matches("HTTPS://")
+        .trim_start_matches("HTTP://")
         .trim_end_matches('/')
         .to_string()
 }
@@ -32,12 +37,17 @@ fn account_initials(email: &str) -> String {
 }
 
 pub fn view_unlock(s: &UiState, p: &Palette) -> El {
-    let server_label = server_host_display(&s.server_url_input.text);
+    let any_busy = s.busy_label.is_some();
+    let login_busy = s.is_busy_with(AsyncRpcKind::Login);
+    let hello_busy = s.is_busy_with(AsyncRpcKind::HelloUnlock);
+
+    let server_label = server_host_display(&s.server_url);
     let server_display = if server_label.is_empty() {
         "vault.bitwarden.com".to_string()
     } else {
         server_label
     };
+    let daemon_connected = s.status.is_some();
 
     // Card Header: Brand + Server Pill
     let brand = row()
@@ -46,8 +56,9 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
         .child(brand_badge(p, 36.0))
         .child(text("VKey").font(HEADLINE_LG).color(p.on_surface));
 
-    let server_btn = row()
+    let mut server_btn = row()
         .key("server-toggle-btn")
+        .max_w(230.0)
         .px(GUTTER_SM)
         .py(GUTTER_XS)
         .gap(GUTTER_XS)
@@ -55,14 +66,32 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
         .radius(R_FULL)
         .fill(p.surface_container_low)
         .border(1.0, p.outline_variant)
-        .focusable(true)
         .motion(motion::SNAPPY)
-        .on_press(|st: &mut UiState| st.server_dropdown_open = !st.server_dropdown_open)
-        .child(status_dot(p.secondary))
-        .child(text(server_display).font(MONO_SM).color(p.on_surface_variant))
+        .child(status_dot(if daemon_connected {
+            p.secondary
+        } else {
+            p.warning
+        }))
+        .child(
+            text(server_display)
+                .min_w(0.0)
+                .truncate()
+                .font(MONO_SM)
+                .color(p.on_surface_variant),
+        )
         .child(ic(&icons::CHEVRON_DOWN, 14.0, p.on_surface_variant));
+    if any_busy {
+        server_btn = server_btn.opacity(0.6);
+    } else {
+        server_btn = server_btn
+            .hover_fill(p.hover_surface)
+            .press_scale(0.98)
+            .focusable(true)
+            .on_press(|st: &mut UiState| st.server_dropdown_open = !st.server_dropdown_open);
+    }
 
     let header = row()
+        .key("unlock-header")
         .w_full()
         .justify_between()
         .center_y()
@@ -81,12 +110,13 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
         .child(header);
 
     // Server Dropdown (inline panel right below header)
-    if s.server_dropdown_open {
-        let cur = s.server_url_input.text.trim();
+    if s.server_dropdown_open && !any_busy {
+        let cur = s.server_url.trim().trim_end_matches('/');
         let opt = |key: &'static str, label: &'static str, url: &'static str, is_custom: bool| {
             let selected = if is_custom {
                 s.custom_server_open
-                    || (cur != "https://vault.bitwarden.com" && cur != "https://vault.bitwarden.eu")
+                    || (!cur.eq_ignore_ascii_case("https://vault.bitwarden.com")
+                        && !cur.eq_ignore_ascii_case("https://vault.bitwarden.eu"))
             } else {
                 cur.eq_ignore_ascii_case(url)
             };
@@ -103,13 +133,19 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
                 } else {
                     p.surface_container_lowest
                 })
+                .hover_fill(if selected {
+                    p.primary_10
+                } else {
+                    p.hover_surface
+                })
                 .focusable(true)
-                .on_press(move |st: &mut UiState| {
-                    st.server_dropdown_open = false;
+                .on_press(move |st: &mut UiState, tx: &mut Tx| {
                     if is_custom {
-                        st.custom_server_open = true;
+                        st.open_custom_server_editor();
+                        tx.focus_when_shown("custom-server-input", true);
                     } else {
-                        st.custom_server_open = false;
+                        st.server_dropdown_open = false;
+                        st.cancel_custom_server_editor();
                         st.set_server_url(url);
                     }
                 })
@@ -119,7 +155,7 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
                         .color(if selected { p.primary } else { p.on_surface }),
                 );
             if selected {
-                r = r.child(ic(&icons::CHECK, 14.0, p.primary));
+                r = r.child(ic(&icons::CHECK, 14.0, p.primary).key(format!("{key}-check")));
             }
             r
         };
@@ -144,41 +180,54 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
                 "https://vault.bitwarden.eu",
                 false,
             ))
-            .child(divider_h(p))
+            .child(divider_h(p).key("srv-div"))
             .child(opt("srv-custom", "自托管服务器...", "", true));
         card_col = card_col.child(dropdown);
     }
 
-    // Custom Self-Hosted Server Row
-    if s.custom_server_open {
+    // Custom Self-Hosted Server Row (isolated draft; cancel leaves confirmed `server_url` intact)
+    if s.custom_server_open && !any_busy {
         let custom_row = row()
             .key("custom-server-row")
             .w_full()
             .gap(GUTTER_XS)
             .center_y()
             .child(
-                el().grow(1.0)
+                el().min_w(0.0)
+                    .grow(1.0)
                     .px(12.0)
                     .py(8.0)
                     .radius(R_DEFAULT)
                     .fill(p.surface_container_lowest)
                     .border(1.0, p.outline_variant)
                     .child(
-                        text_input(&s.server_url_input, MONO_SM)
+                        text_input(&s.custom_server_draft, MONO_SM)
                             .key("custom-server-input")
                             .label("自托管服务器地址")
+                            .placeholder("https://vault.example.com", p.on_surface_variant)
+                            .single_line()
                             .w_full()
                             .color(p.on_surface)
-                            .on_edit(|st: &mut UiState| &mut st.server_url_input),
+                            .on_edit(|st: &mut UiState| &mut st.custom_server_draft)
+                            .on_submit(|st: &mut UiState, _tx| st.apply_custom_server_draft()),
                     ),
             )
-            .child(primary_btn(
+            .child(secondary_btn_opt(
+                "cancel-custom-server-btn",
+                "取消",
+                None,
+                any_busy,
+                p,
+                UiState::cancel_custom_server_editor,
+            ))
+            .child(primary_btn_opt(
                 "apply-custom-server-btn",
                 "应用",
                 None,
                 false,
+                any_busy,
                 p,
-                |st: &mut UiState| st.custom_server_open = false,
+                UiState::apply_custom_server_draft,
             ));
         card_col = card_col.child(custom_row);
     }
@@ -199,51 +248,97 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
             .border(1.0, p.outline_variant)
             .child(
                 row()
+                    .min_w(0.0)
                     .gap(12.0)
                     .center_y()
                     .grow(1.0)
                     .child(avatar_circle(p, account_initials(email_text), 36.0, false))
                     .child(
                         col()
+                            .min_w(0.0)
+                            .grow(1.0)
                             .gap(2.0)
-                            .child(text(display_name).font(LABEL_LG).color(p.on_surface))
+                            .child(
+                                text(display_name)
+                                    .truncate()
+                                    .font(LABEL_LG)
+                                    .color(p.on_surface),
+                            )
                             .child(
                                 text(email_text.to_string())
+                                    .truncate()
                                     .font(MONO_SM)
                                     .color(p.on_surface_variant),
                             ),
                     ),
             )
-            .child(secondary_btn(
+            .child(secondary_btn_opt(
                 "switch-account-btn",
                 "切换账号",
                 None,
+                any_busy,
                 p,
-                |st: &mut UiState| st.editing_account = true,
+                |st: &mut UiState| {
+                    st.clear_sensitive_inputs();
+                    st.editing_account = true;
+                },
             ));
         card_col = card_col.child(account_pill);
     } else {
+        let has_saved_email = !s.config.email.trim().is_empty();
+        let mut email_header = row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .child(text("邮箱账号").font(LABEL_SM).color(p.on_surface));
+        if has_saved_email && !any_busy {
+            email_header = email_header.child(
+                el().key("cancel-switch-account-btn")
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(R_DEFAULT)
+                    .hover_fill(p.hover_surface)
+                    .focusable(true)
+                    .on_press(|st: &mut UiState| {
+                        let saved = st.config.email.clone();
+                        st.email_input = crate::single_line_edit(&saved, false);
+                        st.editing_account = false;
+                        st.clear_sensitive_inputs();
+                    })
+                    .child(text("取消切换").font(LABEL_SM).color(p.primary)),
+            );
+        }
+
+        let mut email_box = el()
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .radius(R_DEFAULT)
+            .fill(p.surface_container_lowest)
+            .border(1.0, p.outline_variant)
+            .child(
+                text_input(&s.email_input, MONO_MD)
+                    .key("input-email")
+                    .label("邮箱账号")
+                    .placeholder("name@example.com", p.on_surface_variant)
+                    .single_line()
+                    .w_full()
+                    .color(p.on_surface)
+                    .on_edit(|st: &mut UiState| &mut st.email_input)
+                    .on_submit(|_st: &mut UiState, tx| {
+                        tx.focus("input-password", true);
+                    }),
+            );
+        if any_busy {
+            email_box = email_box.inert().opacity(0.65);
+        }
+
         let email_field = col()
             .key("email-field-box")
             .w_full()
             .gap(GUTTER_XS)
-            .child(text("邮箱账号").font(LABEL_SM).color(p.on_surface))
-            .child(
-                el().w_full()
-                    .px(12.0)
-                    .py(8.0)
-                    .radius(R_DEFAULT)
-                    .fill(p.surface_container_lowest)
-                    .border(1.0, p.outline_variant)
-                    .child(
-                        text_input(&s.email_input, MONO_MD)
-                            .key("input-email")
-                            .label("邮箱账号")
-                            .w_full()
-                            .color(p.on_surface)
-                            .on_edit(|st: &mut UiState| &mut st.email_input),
-                    ),
-            );
+            .child(email_header)
+            .child(email_box);
         card_col = card_col.child(email_field);
     }
 
@@ -253,7 +348,7 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
     } else {
         &icons::EYE
     };
-    let password_box = row()
+    let mut password_box = row()
         .w_full()
         .px(12.0)
         .py(6.0)
@@ -266,11 +361,15 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
             text_input(&s.password_input, MONO_MD)
                 .key("input-password")
                 .label("主密码")
+                .placeholder("输入主密码", p.on_surface_variant)
+                .single_line()
                 .secure()
                 .revealed(s.show_password)
+                .min_w(0.0)
                 .grow(1.0)
                 .color(p.on_surface)
-                .on_edit(|st: &mut UiState| &mut st.password_input),
+                .on_edit(|st: &mut UiState| &mut st.password_input)
+                .on_submit(|st: &mut UiState, _tx| st.do_login()),
         )
         .child(
             el().key("toggle-password-btn")
@@ -278,6 +377,7 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
                 .size(30.0, 30.0)
                 .radius(R_DEFAULT)
                 .center()
+                .hover_fill(p.hover_surface)
                 .focusable(true)
                 .on_press(|st: &mut UiState| {
                     st.show_password = !st.show_password;
@@ -285,12 +385,17 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
                 })
                 .child(ic(eye_icon, 18.0, p.on_surface_variant)),
         );
+    if any_busy {
+        password_box = password_box.inert().opacity(0.65);
+    }
 
     let mut form = col()
+        .key("unlock-form")
         .w_full()
         .gap(GUTTER_MD)
         .child(
             col()
+                .key("password-field-box")
                 .w_full()
                 .gap(GUTTER_XS)
                 .child(text("主密码").font(LABEL_SM).color(p.on_surface))
@@ -298,67 +403,79 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
         );
 
     if s.need_totp {
+        let mut totp_box = el()
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .radius(R_DEFAULT)
+            .fill(p.surface_container_lowest)
+            .border(1.0, p.outline_variant)
+            .child(
+                text_input(&s.totp_input, MONO_MD)
+                    .key("input-totp")
+                    .label("两步验证 TOTP")
+                    .placeholder("输入 6 位验证码", p.on_surface_variant)
+                    .single_line()
+                    .w_full()
+                    .color(p.on_surface)
+                    .on_edit(|st: &mut UiState| &mut st.totp_input)
+                    .on_submit(|st: &mut UiState, _tx| st.do_login()),
+            );
+        if any_busy {
+            totp_box = totp_box.inert().opacity(0.65);
+        }
         form = form.child(
             col()
                 .key("totp-field-box")
                 .w_full()
                 .gap(GUTTER_XS)
                 .child(text("两步验证 (TOTP 6 位)").font(LABEL_SM).color(p.on_surface))
-                .child(
-                    el().w_full()
-                        .px(12.0)
-                        .py(8.0)
-                        .radius(R_DEFAULT)
-                        .fill(p.surface_container_lowest)
-                        .border(1.0, p.outline_variant)
-                        .child(
-                            text_input(&s.totp_input, MONO_MD)
-                                .key("input-totp")
-                                .label("两步验证 TOTP")
-                                .w_full()
-                                .color(p.on_surface)
-                                .on_edit(|st: &mut UiState| &mut st.totp_input),
-                        ),
-                ),
+                .child(totp_box),
         );
     }
 
-    let submit_label = s.busy_label.unwrap_or("解锁保险库");
-    form = form.child(primary_btn(
+    let submit_label = if login_busy {
+        s.busy_label.unwrap_or("正在登录…")
+    } else {
+        "解锁保险库"
+    };
+    form = form.child(primary_btn_opt(
         "unlock-submit-btn",
         submit_label,
         Some(&icons::LOCK_OPEN),
         true,
+        any_busy,
         p,
         UiState::do_login,
     ));
 
     if let Some((is_err, msg)) = &s.banner {
-        let (bg, fg) = if *is_err {
-            (p.error_container, p.on_error_container)
-        } else {
-            (p.secondary_container, p.on_secondary_container)
-        };
-        form = form.child(
-            row()
-                .key("unlock-feedback")
-                .w_full()
-                .padding(GUTTER_SM)
-                .gap(GUTTER_SM)
-                .center_y()
-                .radius(R_DEFAULT)
-                .fill(bg)
-                .child(ic(&icons::CHECK_CIRCLE, 16.0, fg))
-                .child(text(msg.clone()).wrap().grow(1.0).font(LABEL_SM).color(fg)),
-        );
+        form = form.child(feedback_banner(
+            "unlock-feedback",
+            *is_err,
+            msg.clone(),
+            p,
+            |st: &mut UiState| st.banner = None,
+        ));
     }
 
     card_col = card_col.child(form);
 
-    // Quick Biometric / Hardware Key Unlock Row (2 equal columns)
-    let hello_btn = row()
+    // Quick Biometric Unlock Row
+    let hello_ready = s.status.as_ref().is_some_and(|st| {
+        st.windows_hello_available && st.windows_hello_enabled && st.has_dpapi_wrapped_key
+    });
+    let hello_label = if hello_busy {
+        "等待验证…"
+    } else if s.status.is_some() && !hello_ready {
+        "Windows Hello (未启用)"
+    } else {
+        "使用 Windows Hello 解锁"
+    };
+    let hello_disabled = any_busy || (s.status.is_some() && !hello_ready);
+    let mut hello_btn = row()
         .key("btn-hello")
-        .grow(1.0)
+        .w_full()
         .px(GUTTER_MD)
         .py(10.0)
         .gap(GUTTER_SM)
@@ -366,34 +483,25 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
         .radius(R_DEFAULT)
         .fill(p.surface_container_low)
         .border(1.0, p.outline_variant)
-        .focusable(true)
         .motion(motion::SNAPPY)
-        .on_press(UiState::do_hello_unlock)
         .child(ic(&icons::FINGERPRINT, 18.0, p.primary))
-        .child(text("Windows Hello").font(LABEL_SM).color(p.on_surface));
-
-    let hw_btn = row()
-        .key("btn-hw-key")
-        .grow(1.0)
-        .px(GUTTER_MD)
-        .py(10.0)
-        .gap(GUTTER_SM)
-        .center()
-        .radius(R_DEFAULT)
-        .fill(p.surface_container_low)
-        .border(1.0, p.outline_variant)
-        .focusable(true)
-        .on_press(|st: &mut UiState| {
-            st.banner = Some((false, "硬件密钥 (FIDO2 / YubiKey) 将在后续版本支持".into()));
-        })
-        .child(ic(&icons::USB, 18.0, p.secondary))
-        .child(text("硬件密钥").font(LABEL_SM).color(p.on_surface));
+        .child(text(hello_label).truncate().font(LABEL_SM).color(p.on_surface));
+    if hello_disabled {
+        hello_btn = hello_btn.opacity(0.5);
+    } else {
+        hello_btn = hello_btn
+            .hover_fill(p.hover_surface)
+            .press_scale(0.98)
+            .focusable(true)
+            .on_press(UiState::do_hello_unlock);
+    }
 
     let quick_row = col()
+        .key("unlock-quick-row")
         .w_full()
         .gap(GUTTER_MD)
         .child(divider_h(p))
-        .child(row().w_full().gap(GUTTER_SM).child(hello_btn).child(hw_btn))
+        .child(hello_btn)
         .child(
             text("安全提示：DPAPI 仅对同机同账户可解，管理员强制重置账户密码可能导致密文不可恢复，请妥善保管主密码。")
                 .wrap()
@@ -408,8 +516,16 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
         .key("screen-unlock")
         .w_full()
         .h_full()
-        .center()
-        .padding(GUTTER_LG)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
         .fill(p.surface)
-        .child(card_col)
+        .child(
+            col()
+                .key("unlock-scroll-body")
+                .w_full()
+                .min_h_frac(1.0)
+                .center()
+                .padding(GUTTER_LG)
+                .child(card_col),
+        )
 }

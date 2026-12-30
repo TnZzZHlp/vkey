@@ -3578,7 +3578,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vkey"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "vkey-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "rsa",
@@ -3607,7 +3607,7 @@ dependencies = [
 
 [[package]]
 name = "vkey-bw"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "argon2",
@@ -3631,7 +3631,7 @@ dependencies = [
 
 [[package]]
 name = "vkey-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hmac",
  "serde",
@@ -3646,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "vkey-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3674,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "vkey-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "hmac",
@@ -3691,7 +3691,7 @@ dependencies = [
 
 [[package]]
 name = "vkey-sign-manifest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3705,18 +3705,19 @@ dependencies = [
 
 [[package]]
 name = "vkey-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rune",
  "tracing",
  "vkey-core",
  "vkey-ipc",
  "vkey-win",
+ "zeroize",
 ]
 
 [[package]]
 name = "vkey-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.27",
  "tokio",

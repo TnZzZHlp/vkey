@@ -9,16 +9,19 @@ mod screen_unlock;
 mod screen_vault;
 mod theme;
 
-use rune::{AppSpec, Cx, El, TextEdit, Tx, Waker};
+use rune::{AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use theme::Palette;
 use vkey_core::{VaultFolder, VaultItem, VaultItemKind, VaultItemSummary, VkeyConfig};
 use vkey_ipc::{DaemonStatus, RpcRequest, RpcResponse, SecretString, control_pipe_name, send_ctl_request};
 use vkey_win::pipe::current_user_sid;
+use zeroize::Zeroizing;
+
+const COPY_TOAST_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AsyncRpcKind {
+pub(crate) enum AsyncRpcKind {
     Login,
     HelloUnlock,
     Sync,
@@ -27,6 +30,7 @@ enum AsyncRpcKind {
 }
 
 struct AsyncRpcEvent {
+    generation: u64,
     kind: AsyncRpcKind,
     result: Result<RpcResponse, String>,
 }
@@ -46,13 +50,107 @@ pub enum VaultFilter {
     Folder(String),
 }
 
-fn single_line_edit(initial: &str, secure: bool) -> TextEdit {
+pub(crate) fn single_line_edit(initial: &str, secure: bool) -> TextEdit {
     let mut e = TextEdit::new(initial);
     if secure {
         e.set_secure(true);
     }
     e.set_single_line(true);
     e
+}
+
+pub(crate) fn normalize_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(vkey_core::config::DEFAULT_SERVER_URL.to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("服务器地址不能包含空白字符".into());
+    }
+    let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
+        let lower = s.to_ascii_lowercase();
+        if lower != "https" && lower != "http" {
+            return Err(format!("不支持的服务器协议 \"{s}://\"，仅支持 https:// 或 http://"));
+        }
+        (lower, r)
+    } else if trimmed.contains(":/") {
+        return Err("服务器地址协议格式无效，请使用 https:// 或 http://".into());
+    } else {
+        ("https".to_string(), trimmed)
+    };
+
+    let (authority, path_and_more) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("请输入有效的服务器主机地址".into());
+    }
+    if authority.contains('@') {
+        return Err("服务器地址不应包含用户名或 @ 符号".into());
+    }
+
+    let normalized_authority = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_str, tail)) = after_open.split_once(']') else {
+            return Err("无效的 IPv6 地址格式".into());
+        };
+        if ipv6_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("无效的 IPv6 主机地址".into());
+        }
+        if tail.is_empty() {
+            format!("[{}]", ipv6_str.to_ascii_lowercase())
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("无效的服务器端口号".into());
+            }
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| "无效的服务器端口号".to_string())?;
+            if port == 0 {
+                return Err("无效的服务器端口号".into());
+            }
+            format!("[{}]:{port}", ipv6_str.to_ascii_lowercase())
+        } else {
+            return Err("无效的服务器主机地址".into());
+        }
+    } else {
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let host_valid = !host.is_empty()
+            && host.len() <= 253
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !host_valid {
+            return Err("请输入有效的服务器主机名或 IP 地址".into());
+        }
+        let host_lower = host.to_ascii_lowercase();
+        if let Some(port_str) = port_opt {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("无效的服务器端口号".into());
+            }
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| "无效的服务器端口号".to_string())?;
+            if port == 0 {
+                return Err("无效的服务器端口号".into());
+            }
+            format!("{host_lower}:{port}")
+        } else {
+            host_lower
+        }
+    };
+
+    let clean_path = path_and_more.trim_end_matches('/');
+    Ok(format!("{scheme}://{normalized_authority}{clean_path}"))
 }
 
 pub struct UiState {
@@ -67,23 +165,33 @@ pub struct UiState {
     pub(crate) selected_item_id: Option<String>,
     pub(crate) selected_detail: Option<VaultItem>,
     pub(crate) search_input: TextEdit,
+    pub(crate) last_search_query: String,
     pub(crate) detail_password_revealed: bool,
-    pub(crate) copy_toast: Option<String>,
+    pub(crate) copy_toast: Option<(String, Instant)>,
+    pub(crate) last_totp_tick: u64,
 
     pub(crate) config: VkeyConfig,
-    pub(crate) server_url_input: TextEdit,
+    /// Confirmed server URL used for login (never mutated by an unconfirmed draft).
+    pub(crate) server_url: String,
+    /// Isolated draft editor for custom self-hosted server URL.
+    pub(crate) custom_server_draft: TextEdit,
     pub(crate) email_input: TextEdit,
     pub(crate) password_input: TextEdit,
     pub(crate) show_password: bool,
     pub(crate) totp_input: TextEdit,
     pub(crate) need_totp: bool,
+    pub(crate) pending_login_identity: Option<(String, String)>,
     pub(crate) server_dropdown_open: bool,
     pub(crate) custom_server_open: bool,
     pub(crate) editing_account: bool,
+    pub(crate) confirm_clear_cache: bool,
+    pub(crate) confirm_logout: bool,
     /// `(is_error, message)`
     pub(crate) banner: Option<(bool, String)>,
     /// Non-empty while a background RPC (Argon2id login, Windows Hello, Sync, Update) is in flight.
     pub(crate) busy_label: Option<&'static str>,
+    pub(crate) busy_kind: Option<AsyncRpcKind>,
+    pub(crate) rpc_generation: u64,
     rpc_tx: Sender<AsyncRpcEvent>,
     rpc_rx: Receiver<AsyncRpcEvent>,
     waker: Option<Waker>,
@@ -105,20 +213,28 @@ impl Default for UiState {
             selected_item_id: None,
             selected_detail: None,
             search_input: single_line_edit("", false),
+            last_search_query: String::new(),
             detail_password_revealed: false,
             copy_toast: None,
+            last_totp_tick: 0,
             config: VkeyConfig::default(),
-            server_url_input: single_line_edit(vkey_core::config::DEFAULT_SERVER_URL, false),
+            server_url: vkey_core::config::DEFAULT_SERVER_URL.to_string(),
+            custom_server_draft: single_line_edit("", false),
             email_input: single_line_edit("", false),
             password_input: single_line_edit("", true),
             show_password: false,
             totp_input: single_line_edit("", false),
             need_totp: false,
+            pending_login_identity: None,
             server_dropdown_open: false,
             custom_server_open: false,
             editing_account: false,
+            confirm_clear_cache: false,
+            confirm_logout: false,
             banner: None,
             busy_label: None,
+            busy_kind: None,
+            rpc_generation: 0,
             rpc_tx,
             rpc_rx,
             waker: None,
@@ -134,24 +250,145 @@ impl UiState {
             .ctl_pipe
             .as_deref()
             .ok_or_else(|| "无法获取当前用户 SID，已拒绝不安全的控制管道连接".to_string())?;
-        let token = std::fs::read_to_string(VkeyConfig::ipc_token_path())
-            .map_err(|e| format!("无法读取后台 IPC 认证令牌（请确认 vkey-daemon 正在运行）: {e}"))?;
+        let token = Zeroizing::new(
+            std::fs::read_to_string(VkeyConfig::ipc_token_path()).map_err(|e| {
+                format!("无法读取后台 IPC 认证令牌（请确认 vkey-daemon 正在运行）: {e}")
+            })?,
+        );
         send_ctl_request(pipe, token.trim(), req).map_err(|e| format!("无法连接 vkey-daemon: {e}"))
     }
 
+    pub(crate) fn invalidate_in_flight_rpcs(&mut self) {
+        self.rpc_generation = self.rpc_generation.wrapping_add(1);
+        self.busy_label = None;
+        self.busy_kind = None;
+    }
+
     pub(crate) fn set_server_url(&mut self, url: &str) {
-        self.server_url_input = single_line_edit(url, false);
+        let changed = self.server_url.trim() != url.trim();
+        self.server_url = url.trim().to_string();
+        if changed {
+            self.invalidate_pending_login_if_identity_changed();
+        }
+    }
+
+    pub(crate) fn open_custom_server_editor(&mut self) {
+        self.server_dropdown_open = false;
+        self.custom_server_open = true;
+        let cur = self.server_url.trim().trim_end_matches('/');
+        let draft_init = if cur.eq_ignore_ascii_case("https://vault.bitwarden.com")
+            || cur.eq_ignore_ascii_case("https://vault.bitwarden.eu")
+        {
+            ""
+        } else {
+            cur
+        };
+        self.custom_server_draft = single_line_edit(draft_init, false);
+    }
+
+    pub(crate) fn cancel_custom_server_editor(&mut self) {
+        self.custom_server_open = false;
+        self.custom_server_draft = single_line_edit("", false);
+    }
+
+    pub(crate) fn apply_custom_server_draft(&mut self) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        if self.custom_server_draft.text.trim().is_empty() {
+            self.banner = Some((true, "请输入自托管服务器地址".into()));
+            return;
+        }
+        match normalize_server_url(&self.custom_server_draft.text) {
+            Ok(normalized) => {
+                self.set_server_url(&normalized);
+                self.custom_server_open = false;
+                self.custom_server_draft = single_line_edit("", false);
+                self.banner = None;
+            }
+            Err(msg) => {
+                self.banner = Some((true, msg));
+            }
+        }
+    }
+
+    pub(crate) fn set_copy_toast(&mut self, msg: String) {
+        self.copy_toast = Some((msg, Instant::now()));
+    }
+
+    pub(crate) fn copy_toast_text(&self) -> Option<&str> {
+        self.copy_toast.as_ref().map(|(msg, _)| msg.as_str())
+    }
+
+    pub(crate) fn clear_sensitive_inputs(&mut self) {
+        self.password_input.clear();
+        self.password_input = single_line_edit("", true);
+        self.show_password = false;
+        self.totp_input.clear();
+        self.totp_input = single_line_edit("", false);
+        self.need_totp = false;
+        self.pending_login_identity = None;
+    }
+
+    pub(crate) fn invalidate_pending_login_if_identity_changed(&mut self) {
+        let Some((ref bound_server, ref bound_email)) = self.pending_login_identity else {
+            return;
+        };
+        let cur_server_norm = normalize_server_url(&self.server_url).ok();
+        let cur_email = self.email_input.text.trim();
+        let same_server = cur_server_norm.as_deref() == Some(bound_server.as_str());
+        let same_email = cur_email.eq_ignore_ascii_case(bound_email);
+        if !same_server || !same_email {
+            if self.busy_kind == Some(AsyncRpcKind::Login) {
+                self.invalidate_in_flight_rpcs();
+            }
+            self.clear_sensitive_inputs();
+        }
+    }
+
+    pub(crate) fn clear_search(&mut self) {
+        self.search_input = single_line_edit("", false);
+        self.last_search_query.clear();
+        self.ensure_valid_selection();
+    }
+
+    pub(crate) fn navigate_to(&mut self, target: Screen) {
+        if self.screen != target {
+            self.banner = None;
+            self.confirm_clear_cache = false;
+            self.confirm_logout = false;
+            if self.screen == Screen::Unlock && target != Screen::Unlock {
+                self.clear_sensitive_inputs();
+            }
+            if self.screen == Screen::Vault && target != Screen::Vault {
+                self.detail_password_revealed = false;
+                self.copy_toast = None;
+            }
+            self.screen = target;
+        }
+    }
+
+    pub(crate) fn is_busy_with(&self, kind: AsyncRpcKind) -> bool {
+        self.busy_kind == Some(kind)
     }
 
     pub(crate) fn wipe_vault_view(&mut self) {
+        self.invalidate_in_flight_rpcs();
         self.folders.clear();
         self.items.clear();
+        self.filter = VaultFilter::All;
         self.selected_item_id = None;
         self.selected_detail = None;
         self.active_session_id = None;
+        self.search_input.clear();
+        self.search_input = single_line_edit("", false);
+        self.last_search_query.clear();
         self.detail_password_revealed = false;
         self.copy_toast = None;
-        self.screen = Screen::Unlock;
+        self.confirm_clear_cache = false;
+        self.confirm_logout = false;
+        self.clear_sensitive_inputs();
+        self.navigate_to(Screen::Unlock);
     }
 
     /// Revalidates that the daemon is still unlocked under the exact same `session_id`
@@ -198,7 +435,7 @@ impl UiState {
                     }
                     self.active_session_id = st.session_id;
                     if self.screen == Screen::Unlock {
-                        self.screen = Screen::Vault;
+                        self.navigate_to(Screen::Vault);
                     }
                 }
                 self.status = Some(st);
@@ -218,7 +455,7 @@ impl UiState {
         };
 
         if let Ok(RpcResponse::Settings(cfg)) = self.rpc(RpcRequest::GetSettings) {
-            self.server_url_input = single_line_edit(&cfg.server_url, false);
+            self.server_url = cfg.server_url.clone();
             self.email_input = single_line_edit(&cfg.email, false);
             if cfg.email.trim().is_empty() {
                 self.editing_account = true;
@@ -235,6 +472,7 @@ impl UiState {
                 self.folders = folders;
                 self.items = items;
                 self.selected_detail = None;
+                self.ensure_valid_filter();
                 self.ensure_valid_selection();
             }
             Ok(RpcResponse::Error { message }) | Err(message) => {
@@ -244,6 +482,14 @@ impl UiState {
             _ => {
                 self.wipe_vault_view();
             }
+        }
+    }
+
+    pub(crate) fn ensure_valid_filter(&mut self) {
+        if let VaultFilter::Folder(ref fid) = self.filter
+            && !self.folders.iter().any(|f| f.id == *fid)
+        {
+            self.filter = VaultFilter::All;
         }
     }
 
@@ -294,6 +540,7 @@ impl UiState {
             self.selected_item_id = visible_ids.into_iter().next();
             self.selected_detail = None;
             self.detail_password_revealed = false;
+            self.copy_toast = None;
         }
         self.load_selected_detail();
     }
@@ -341,21 +588,32 @@ impl UiState {
             return;
         }
         let Some(pipe) = self.ctl_pipe.clone() else {
+            if kind == AsyncRpcKind::Login {
+                self.clear_sensitive_inputs();
+            }
             self.banner = Some((true, "无法获取当前用户 SID，已拒绝不安全的控制管道连接".into()));
             return;
         };
+        self.rpc_generation = self.rpc_generation.wrapping_add(1);
+        let generation = self.rpc_generation;
         self.busy_label = Some(busy_label);
+        self.busy_kind = Some(kind);
         self.banner = None;
         let tx = self.rpc_tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
             let result = std::fs::read_to_string(VkeyConfig::ipc_token_path())
+                .map(Zeroizing::new)
                 .map_err(|e| format!("无法读取后台 IPC 认证令牌（请确认 vkey-daemon 正在运行）: {e}"))
                 .and_then(|token| {
                     send_ctl_request(&pipe, token.trim(), req)
                         .map_err(|e| format!("无法连接 vkey-daemon: {e}"))
                 });
-            let _ = tx.send(AsyncRpcEvent { kind, result });
+            let _ = tx.send(AsyncRpcEvent {
+                generation,
+                kind,
+                result,
+            });
             if let Some(w) = waker {
                 w();
             }
@@ -363,29 +621,53 @@ impl UiState {
     }
 
     fn handle_async_rpc_event(&mut self, ev: AsyncRpcEvent) {
+        // Re-check login identity before processing in-flight Login responses
+        // so direct edits to email_input before the next watchdog tick invalidate stale responses.
+        if ev.kind == AsyncRpcKind::Login {
+            self.invalidate_pending_login_if_identity_changed();
+        }
+        // Discard stale responses from RPCs invalidated by lock, logout, or identity change.
+        if ev.generation != self.rpc_generation {
+            return;
+        }
         self.busy_label = None;
+        self.busy_kind = None;
         match ev.kind {
             AsyncRpcKind::Login => match ev.result {
                 Ok(RpcResponse::Ok { message }) => {
-                    self.need_totp = false;
+                    self.clear_sensitive_inputs();
                     self.editing_account = false;
+                    self.navigate_to(Screen::Vault);
                     self.banner = Some((false, message));
-                    self.screen = Screen::Vault;
                     self.refresh_from_daemon();
                 }
                 Ok(RpcResponse::TwoFactorRequired { .. }) => {
+                    if self.pending_login_identity.is_none() {
+                        self.clear_sensitive_inputs();
+                        return;
+                    }
+                    self.totp_input.clear();
+                    self.totp_input = single_line_edit("", false);
+                    self.show_password = false;
+                    self.password_input.set_revealed(false);
                     self.need_totp = true;
-                    self.banner = Some((false, "需要两步验证，请输入 6 位 TOTP 验证码".into()));
+                    self.banner = Some((false, "需要两步验证，请输入 6 位 TOTP 验证码后再次点击解锁".into()));
                 }
                 Ok(RpcResponse::Error { message }) | Err(message) => {
+                    // Fail closed on any login error or transport failure: clear held master password.
+                    self.clear_sensitive_inputs();
                     self.banner = Some((true, message));
                 }
-                _ => {}
+                _ => {
+                    self.clear_sensitive_inputs();
+                    self.banner = Some((true, "收到非预期的后台响应，请重试".into()));
+                }
             },
             AsyncRpcKind::HelloUnlock => match ev.result {
                 Ok(RpcResponse::Ok { message }) => {
+                    self.clear_sensitive_inputs();
+                    self.navigate_to(Screen::Vault);
                     self.banner = Some((false, message));
-                    self.screen = Screen::Vault;
                     self.refresh_from_daemon();
                 }
                 Ok(RpcResponse::Error { message }) | Err(message) => {
@@ -433,15 +715,45 @@ impl UiState {
         if self.busy_label.is_some() {
             return;
         }
-        let pw = std::mem::take(&mut self.password_input.text);
-        self.password_input = single_line_edit("", true);
+        self.invalidate_pending_login_if_identity_changed();
+
+        let email = self.email_input.text.trim().to_string();
+        if email.is_empty() {
+            self.editing_account = true;
+            self.banner = Some((true, "请输入邮箱账号".into()));
+            return;
+        }
+        if self.password_input.text.is_empty() {
+            self.banner = Some((true, "请输入主密码".into()));
+            return;
+        }
+        let server_url = match normalize_server_url(&self.server_url) {
+            Ok(url) => url,
+            Err(msg) => {
+                self.banner = Some((true, msg));
+                return;
+            }
+        };
+        self.server_url = server_url.clone();
+        self.server_dropdown_open = false;
+        self.cancel_custom_server_editor();
+
+        // Mask password immediately on submit and clear one-time TOTP code.
         self.show_password = false;
-        let totp = std::mem::take(&mut self.totp_input.text);
+        self.password_input.set_revealed(false);
+        let pw = self.password_input.text.clone();
+        let totp_raw = Zeroizing::new(std::mem::take(&mut self.totp_input.text));
         self.totp_input = single_line_edit("", false);
-        let totp_trimmed = totp.trim().to_string();
+        let totp_trimmed = totp_raw.trim().to_string();
+
+        self.pending_login_identity = Some((
+            server_url.trim_end_matches('/').to_string(),
+            email.clone(),
+        ));
+
         let req = RpcRequest::Login {
-            server_url: self.server_url_input.text.trim().to_string(),
-            email: self.email_input.text.trim().to_string(),
+            server_url,
+            email,
             master_password: SecretString(pw),
             totp_code: (!totp_trimmed.is_empty()).then(|| SecretString(totp_trimmed)),
         };
@@ -464,14 +776,12 @@ impl UiState {
     pub(crate) fn do_lock(&mut self) {
         match self.rpc(RpcRequest::Lock) {
             Ok(RpcResponse::Ok { message }) => {
-                self.banner = Some((false, message));
                 self.wipe_vault_view();
-                self.screen = Screen::Unlock;
+                self.banner = Some((false, message));
                 self.refresh_from_daemon();
             }
             Ok(RpcResponse::Error { message }) | Err(message) => {
                 self.wipe_vault_view();
-                self.screen = Screen::Unlock;
                 self.banner = Some((true, message));
             }
             _ => {}
@@ -482,22 +792,34 @@ impl UiState {
         self.spawn_async_rpc("正在同步密码库…", AsyncRpcKind::Sync, RpcRequest::Sync);
     }
 
-    pub(crate) fn save_settings(&mut self) {
+    pub(crate) fn update_config(&mut self, mutate: impl FnOnce(&mut VkeyConfig)) {
+        let prev = self.config.clone();
+        mutate(&mut self.config);
         match self.rpc(RpcRequest::UpdateSettings {
             config: self.config.clone(),
         }) {
             Ok(RpcResponse::Ok { message }) => self.banner = Some((false, message)),
             Ok(RpcResponse::Error { message }) | Err(message) => {
+                // Strictly roll back if UpdateSettings failed, even when GetSettings also fails.
                 if let Ok(RpcResponse::Settings(cfg)) = self.rpc(RpcRequest::GetSettings) {
                     self.config = cfg;
+                } else {
+                    self.config = prev;
                 }
                 self.banner = Some((true, message));
             }
-            _ => {}
+            _ => {
+                self.config = prev;
+                self.banner = Some((true, "保存设置时收到非预期的后台响应，已回滚".into()));
+            }
         }
     }
 
     pub(crate) fn do_clear_cache(&mut self) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        self.confirm_clear_cache = false;
         match self.rpc(RpcRequest::ClearCache) {
             Ok(RpcResponse::Ok { message }) => {
                 self.banner = Some((false, message));
@@ -509,11 +831,15 @@ impl UiState {
     }
 
     pub(crate) fn do_logout(&mut self) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        self.confirm_logout = false;
+        self.clear_sensitive_inputs();
         match self.rpc(RpcRequest::Logout) {
             Ok(RpcResponse::Ok { message }) => {
                 self.wipe_vault_view();
                 self.editing_account = true;
-                self.screen = Screen::Unlock;
                 self.banner = Some((false, message));
                 self.refresh_from_daemon();
             }
@@ -552,26 +878,128 @@ fn setup_session_watchdog(s: &mut UiState, waker: Waker) {
     s.waker = Some(waker.clone());
     std::thread::spawn(move || {
         loop {
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(1));
             waker();
         }
     });
 }
 
-fn poll_session_watchdog(s: &mut UiState, _now: f64, _tx: &mut Tx) -> bool {
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn poll_session_watchdog(s: &mut UiState, _now: f64, _tx: &mut Tx) -> bool {
     let mut dirty = false;
     while let Ok(ev) = s.rpc_rx.try_recv() {
         s.handle_async_rpc_event(ev);
         dirty = true;
     }
-    let has_live_session =
-        s.active_session_id.is_some() || s.selected_detail.is_some() || !s.items.is_empty();
-    if has_live_session && s.last_session_check.elapsed() >= Duration::from_secs(2) {
-        if !s.verify_active_session() {
+
+    // If the user edits server or email while a 2FA password is held, drop it immediately.
+    if s.screen == Screen::Unlock && s.pending_login_identity.is_some() {
+        let had_pw = !s.password_input.text.is_empty() || s.need_totp;
+        s.invalidate_pending_login_if_identity_changed();
+        if had_pw && s.pending_login_identity.is_none() {
             dirty = true;
         }
     }
+
+    // Keep right-hand detail panel synced when search query changes.
+    if s.screen == Screen::Vault && s.search_input.text != s.last_search_query {
+        s.last_search_query = s.search_input.text.clone();
+        s.ensure_valid_selection();
+        dirty = true;
+    }
+
+    // Auto-dismiss copy toast after TTL.
+    if let Some((_, shown_at)) = &s.copy_toast
+        && shown_at.elapsed() >= COPY_TOAST_TTL
+    {
+        s.copy_toast = None;
+        dirty = true;
+    }
+
+    // Refresh TOTP countdown & code every second while viewing an item with TOTP.
+    if s.screen == Screen::Vault
+        && s.selected_detail.as_ref().is_some_and(VaultItem::has_totp)
+    {
+        let now_sec = current_unix_secs();
+        if now_sec != s.last_totp_tick {
+            s.last_totp_tick = now_sec;
+            dirty = true;
+        }
+    }
+
+    let has_live_session =
+        s.active_session_id.is_some() || s.selected_detail.is_some() || !s.items.is_empty();
+    if has_live_session
+        && s.last_session_check.elapsed() >= Duration::from_secs(2)
+        && !s.verify_active_session()
+    {
+        dirty = true;
+    }
     dirty
+}
+
+pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.screen == Screen::Vault && ev.is_command('k') {
+        tx.focus("vault-search-input", true);
+        return true;
+    }
+    if ev.key == Key::Escape {
+        match s.screen {
+            Screen::Unlock => {
+                if s.server_dropdown_open {
+                    s.server_dropdown_open = false;
+                    return true;
+                }
+                if s.custom_server_open {
+                    s.cancel_custom_server_editor();
+                    return true;
+                }
+                if s.banner.is_some() {
+                    s.banner = None;
+                    return true;
+                }
+            }
+            Screen::Vault => {
+                if !s.search_input.text.is_empty() {
+                    s.clear_search();
+                    return true;
+                }
+                if s.copy_toast.is_some() {
+                    s.copy_toast = None;
+                    return true;
+                }
+                if s.banner.is_some() {
+                    s.banner = None;
+                    return true;
+                }
+            }
+            Screen::Settings => {
+                if s.confirm_clear_cache || s.confirm_logout {
+                    s.confirm_clear_cache = false;
+                    s.confirm_logout = false;
+                    return true;
+                }
+                if s.banner.is_some() {
+                    s.banner = None;
+                    return true;
+                }
+                let target = if s.verify_active_session() {
+                    Screen::Vault
+                } else {
+                    Screen::Unlock
+                };
+                s.navigate_to(target);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Launches the on-demand Rune GPU window; returns (and terminates `vkey-ui`) when the window closes.
@@ -582,8 +1010,10 @@ pub fn run() {
         UiState::default,
         view,
     );
+    spec.min_size = Some((900.0, 580.0));
     spec.setup = Some(setup_session_watchdog);
     spec.poll = Some(poll_session_watchdog);
+    spec.on_key = Some(handle_global_key);
     rune::run(spec);
 }
 
@@ -660,20 +1090,28 @@ mod tests {
             selected_item_id: Some("ssh-1".into()),
             selected_detail: Some(item_ssh),
             search_input: single_line_edit("", false),
+            last_search_query: String::new(),
             detail_password_revealed: false,
             copy_toast: None,
+            last_totp_tick: 0,
             config: VkeyConfig::default(),
-            server_url_input: single_line_edit(vkey_core::config::DEFAULT_SERVER_URL, false),
+            server_url: vkey_core::config::DEFAULT_SERVER_URL.to_string(),
+            custom_server_draft: single_line_edit("", false),
             email_input: single_line_edit("alice@studio.dev", false),
             password_input: single_line_edit("", true),
             show_password: false,
             totp_input: single_line_edit("", false),
             need_totp: false,
+            pending_login_identity: None,
             server_dropdown_open: false,
             custom_server_open: false,
             editing_account: false,
+            confirm_clear_cache: false,
+            confirm_logout: false,
             banner: None,
             busy_label: None,
+            busy_kind: None,
+            rpc_generation: 0,
             rpc_tx,
             rpc_rx,
             waker: None,
@@ -702,6 +1140,31 @@ mod tests {
     }
 
     #[test]
+    fn unlock_password_input_masks_one_dot_per_char_not_multiline_mask() {
+        let mut st = sample_state(Screen::Unlock);
+        st.password_input = single_line_edit("a", true);
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(st, view, (1040.0, 680.0), env);
+        rt.frame(0.0);
+        assert!(!rt.state.password_input.is_hidden_multiline());
+        let (x, y) = rt.find("input-password").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        // Verify typing another char keeps single-line per-char bullet masking.
+        rt.key(KeyEvent {
+            key: Key::Text("b".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.password_input.text, "ab");
+        assert!(!rt.state.password_input.is_hidden_multiline());
+    }
+
+    #[test]
     fn vault_screen_switches_items_and_opens_settings() {
         let env = Env {
             system_dark: true,
@@ -727,12 +1190,437 @@ mod tests {
     #[test]
     fn wipe_vault_view_clears_all_secrets_and_returns_to_unlock() {
         let mut st = sample_state(Screen::Vault);
-        assert!(!st.items.is_empty());
-        assert!(st.selected_detail.is_some());
+        st.active_session_id = Some(42);
+        st.search_input = single_line_edit("secret-query", false);
+        st.last_search_query = "secret-query".into();
+        st.filter = VaultFilter::Folder("f-1".into());
+        st.password_input = single_line_edit("pw", true);
+        st.show_password = true;
+        st.totp_input = single_line_edit("123456", false);
+        st.need_totp = true;
+        st.pending_login_identity = Some((
+            "https://vault.bitwarden.com".into(),
+            "alice@studio.dev".into(),
+        ));
+        st.set_copy_toast("已复制密码".into());
+        st.busy_label = Some("正在同步…");
+        st.busy_kind = Some(AsyncRpcKind::Sync);
+        let gen_before = st.rpc_generation;
+
         st.wipe_vault_view();
+
         assert!(st.items.is_empty());
         assert!(st.selected_detail.is_none());
         assert!(st.selected_item_id.is_none());
+        assert!(st.active_session_id.is_none());
+        assert!(st.search_input.text.is_empty());
+        assert!(st.last_search_query.is_empty());
+        assert_eq!(st.filter, VaultFilter::All);
+        assert!(st.password_input.text.is_empty());
+        assert!(!st.show_password);
+        assert!(st.totp_input.text.is_empty());
+        assert!(!st.need_totp);
+        assert!(st.pending_login_identity.is_none());
+        assert!(st.copy_toast.is_none());
+        assert!(st.busy_label.is_none());
+        assert!(st.busy_kind.is_none());
+        assert_ne!(st.rpc_generation, gen_before);
         assert_eq!(st.screen, Screen::Unlock);
+    }
+
+    #[test]
+    fn normalize_server_url_validates_schemes_hosts_ipv6_and_ports() {
+        assert_eq!(
+            normalize_server_url("").unwrap(),
+            vkey_core::config::DEFAULT_SERVER_URL
+        );
+        assert_eq!(
+            normalize_server_url("HTTPS://Vault.Example.COM:8443/TenantA/").unwrap(),
+            "https://vault.example.com:8443/TenantA"
+        );
+        assert_eq!(
+            normalize_server_url("vault.example.com").unwrap(),
+            "https://vault.example.com"
+        );
+        assert_eq!(
+            normalize_server_url("http://[::1]:8080/").unwrap(),
+            "http://[::1]:8080"
+        );
+
+        for bad in [
+            "ftp://example.com",
+            "http:/example.com",
+            "https://",
+            "https://user@example.com",
+            "https://[invalid]",
+            "https://example.com:+443",
+            "https://example.com:0",
+            "https://example.com:abc",
+            "https://-bad.example.com",
+            "https://bad-.example.com",
+            "https://example .com",
+        ] {
+            assert!(
+                normalize_server_url(bad).is_err(),
+                "expected invalid url to fail: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn login_validation_and_2fa_retention_fail_closed() {
+        let mut st = sample_state(Screen::Unlock);
+        st.email_input = single_line_edit("", false);
+        st.password_input = single_line_edit("secret", true);
+        st.do_login();
+        assert!(st.banner.as_ref().is_some_and(|(err, _)| *err));
+        assert!(st.busy_label.is_none());
+
+        st.email_input = single_line_edit("alice@studio.dev", false);
+        st.password_input = single_line_edit("", true);
+        st.do_login();
+        assert!(st.banner.as_ref().is_some_and(|(err, _)| *err));
+        assert!(st.busy_label.is_none());
+
+        // Simulate 2FA challenge retaining password bound to identity, then clearing on identity change.
+        st.password_input = single_line_edit("my-master-pw", true);
+        st.show_password = true;
+        st.pending_login_identity = Some((
+            "https://vault.bitwarden.com".into(),
+            "alice@studio.dev".into(),
+        ));
+        let gen1 = st.rpc_generation;
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: gen1,
+            kind: AsyncRpcKind::Login,
+            result: Ok(RpcResponse::TwoFactorRequired {
+                providers: vec!["0".into()],
+            }),
+        });
+        assert!(st.need_totp);
+        assert!(!st.show_password);
+        assert_eq!(st.password_input.text, "my-master-pw");
+
+        // Changing server URL invalidates held password.
+        st.set_server_url("https://vault.bitwarden.eu");
+        assert!(st.password_input.text.is_empty());
+        assert!(!st.need_totp);
+
+        // Unexpected Login response fails closed and wipes password.
+        st.password_input = single_line_edit("my-master-pw", true);
+        st.need_totp = true;
+        let gen2 = st.rpc_generation;
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: gen2,
+            kind: AsyncRpcKind::Login,
+            result: Ok(RpcResponse::Keys(vec![])),
+        });
+        assert!(st.password_input.text.is_empty());
+        assert!(!st.need_totp);
+        assert!(st.banner.as_ref().is_some_and(|(err, _)| *err));
+    }
+
+    #[test]
+    fn custom_server_draft_cancel_preserves_confirmed_server_url() {
+        let mut st = sample_state(Screen::Unlock);
+        let original = st.server_url.clone();
+        st.open_custom_server_editor();
+        assert!(st.custom_server_open);
+        assert_eq!(st.server_url, original);
+
+        st.custom_server_draft = single_line_edit("https://unconfirmed.example.com", false);
+        let mut tx = Tx::default();
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        assert!(handle_global_key(&mut st, &esc, &mut tx));
+        assert!(!st.custom_server_open);
+        assert_eq!(st.server_url, original);
+        assert!(st.custom_server_draft.text.is_empty());
+    }
+
+    #[test]
+    fn async_rpc_generation_discards_stale_sync_and_login_responses() {
+        // Stale sync response arriving after lock must be ignored.
+        let mut st = sample_state(Screen::Vault);
+        st.busy_label = Some("正在同步…");
+        st.busy_kind = Some(AsyncRpcKind::Sync);
+        let stale_gen = st.rpc_generation;
+        st.wipe_vault_view();
+        st.banner = Some((false, "已锁定".into()));
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: stale_gen,
+            kind: AsyncRpcKind::Sync,
+            result: Ok(RpcResponse::Ok {
+                message: "同步成功".into(),
+            }),
+        });
+        assert_eq!(st.screen, Screen::Unlock);
+        assert_eq!(st.banner.as_ref().map(|(_, m)| m.as_str()), Some("已锁定"));
+
+        // Stale 2FA response arriving after identity changed must be ignored.
+        let mut st2 = sample_state(Screen::Unlock);
+        st2.busy_kind = Some(AsyncRpcKind::Login);
+        st2.busy_label = Some("登录中…");
+        st2.pending_login_identity = Some((
+            "https://vault.bitwarden.com".into(),
+            "alice@studio.dev".into(),
+        ));
+        let login_gen = st2.rpc_generation;
+        st2.set_server_url("https://vault.bitwarden.eu");
+        st2.handle_async_rpc_event(AsyncRpcEvent {
+            generation: login_gen,
+            kind: AsyncRpcKind::Login,
+            result: Ok(RpcResponse::TwoFactorRequired {
+                providers: vec!["0".into()],
+            }),
+        });
+        // Stale Login Ok response arriving after direct email edit (before watchdog tick) must be ignored.
+        let mut st3 = sample_state(Screen::Unlock);
+        st3.busy_kind = Some(AsyncRpcKind::Login);
+        st3.busy_label = Some("登录中…");
+        st3.email_input = single_line_edit("alice@studio.dev", false);
+        st3.password_input = single_line_edit("pw", true);
+        st3.pending_login_identity = Some((
+            "https://vault.bitwarden.com".into(),
+            "alice@studio.dev".into(),
+        ));
+        let login_gen3 = st3.rpc_generation;
+        st3.email_input = single_line_edit("bob@studio.dev", false);
+        st3.handle_async_rpc_event(AsyncRpcEvent {
+            generation: login_gen3,
+            kind: AsyncRpcKind::Login,
+            result: Ok(RpcResponse::Ok {
+                message: "已解锁".into(),
+            }),
+        });
+        assert_eq!(st3.screen, Screen::Unlock);
+        assert!(st3.password_input.text.is_empty());
+        assert!(st3.pending_login_identity.is_none());
+    }
+
+    #[test]
+    fn settings_update_rolls_back_on_rpc_failure_and_deleted_folder_resets_filter() {
+        let mut st = sample_state(Screen::Settings);
+        assert!(!st.config.lock_on_suspend);
+        st.update_config(|cfg| cfg.lock_on_suspend = true);
+        // ctl_pipe points to nonexistent socket -> UpdateSettings & GetSettings both fail -> must roll back!
+        assert!(!st.config.lock_on_suspend);
+        assert!(st.banner.as_ref().is_some_and(|(err, _)| *err));
+
+        st.folders = vec![VaultFolder {
+            id: "f-keep".into(),
+            name: "Keep".into(),
+        }];
+        st.filter = VaultFilter::Folder("f-deleted".into());
+        st.ensure_valid_filter();
+        assert_eq!(st.filter, VaultFilter::All);
+    }
+
+    #[test]
+    fn minimum_window_size_renders_all_screens_with_reachable_controls() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        for screen in [Screen::Unlock, Screen::Vault, Screen::Settings] {
+            let mut rt = Runtime::new(sample_state(screen), view, (900.0, 580.0), env);
+            rt.frame(0.0);
+            match screen {
+                Screen::Unlock => {
+                    let (x, y) = rt.find("unlock-submit-btn").unwrap();
+                    assert!(x > 0.0 && x < 900.0 && y > 0.0 && y < 580.0);
+                }
+                Screen::Vault => {
+                    let (x, y) = rt.find("vault-search-input").unwrap();
+                    assert!(x > 0.0 && x < 900.0 && y > 0.0 && y < 580.0);
+                }
+                Screen::Settings => {
+                    let (x, y) = rt.find("btn-back-vault").unwrap();
+                    assert!(x > 0.0 && x < 900.0 && y > 0.0 && y < 580.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vault_screen_handles_many_items_card_cvv_and_search_sync() {
+        let mut st = sample_state(Screen::Vault);
+        let card_item = VaultItem {
+            id: "card-1".into(),
+            kind: VaultItemKind::Card,
+            name: "Corporate Visa".into(),
+            folder_id: None,
+            favorite: true,
+            revision_date: Some("2026-12-30".into()),
+            notes: Some("Travel expenses".into()),
+            username: None,
+            password: None,
+            totp_secret: None,
+            uris: vec![],
+            cardholder_name: Some("Alice".into()),
+            card_brand: Some("Visa".into()),
+            card_number: Some("4242424242424242".into()),
+            card_exp_month: Some("12".into()),
+            card_exp_year: Some("2029".into()),
+            card_code: Some("987".into()),
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: None,
+            ssh_fingerprint: None,
+            ssh_public_key: None,
+        };
+        st.items.push(card_item.summary());
+        for i in 0..30 {
+            st.items.push(VaultItemSummary {
+                id: format!("extra-{i}"),
+                kind: VaultItemKind::SecureNote,
+                name: format!("Note #{i} with a very long title to test truncation"),
+                subtitle: "安全笔记".into(),
+                avatar_initials: "N".into(),
+                folder_id: None,
+                favorite: false,
+                has_totp: false,
+                ssh_algorithm: None,
+                ssh_fingerprint: None,
+                ssh_public_key: None,
+                revision_date: None,
+            });
+        }
+        st.selected_item_id = Some("card-1".into());
+        st.selected_detail = Some(card_item);
+
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(st, view, (1040.0, 680.0), env);
+        rt.frame(0.0);
+        // Card CVV reveal button must exist.
+        assert!(rt.find("toggle-card-cvv").is_some());
+
+        // Search change syncs selection and clears stale toast.
+        rt.state.set_copy_toast("已复制卡号到剪贴板".into());
+        rt.state.search_input = single_line_edit("GitHub", false);
+        let mut tx = Tx::default();
+        assert!(poll_session_watchdog(&mut rt.state, 0.0, &mut tx));
+        assert_eq!(rt.state.selected_item_id.as_deref(), Some("login-1"));
+        assert!(rt.state.copy_toast.is_none());
+    }
+
+    #[test]
+    fn watchdog_refreshes_totp_and_expires_copy_toast() {
+        let mut st = sample_state(Screen::Vault);
+        let login_item = VaultItem {
+            id: "login-1".into(),
+            kind: VaultItemKind::Login,
+            name: "GitHub".into(),
+            folder_id: None,
+            favorite: false,
+            revision_date: None,
+            notes: None,
+            username: Some("alice".into()),
+            password: Some("pw".into()),
+            totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
+            uris: vec![],
+            cardholder_name: None,
+            card_brand: None,
+            card_number: None,
+            card_exp_month: None,
+            card_exp_year: None,
+            card_code: None,
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: None,
+            ssh_fingerprint: None,
+            ssh_public_key: None,
+        };
+        st.selected_item_id = Some("login-1".into());
+        st.selected_detail = Some(login_item);
+        st.last_totp_tick = 0;
+        st.copy_toast = Some(("已复制".into(), Instant::now() - Duration::from_secs(5)));
+
+        let mut tx = Tx::default();
+        assert!(poll_session_watchdog(&mut st, 0.0, &mut tx));
+        assert!(st.copy_toast.is_none());
+        assert!(st.last_totp_tick > 0);
+    }
+
+    #[test]
+    fn settings_screen_inline_confirm_is_mutually_exclusive_and_cancellable() {
+        let mut st = sample_state(Screen::Settings);
+        st.status = Some(DaemonStatus {
+            unlocked: true,
+            session_id: Some(1),
+            email: "alice@studio.dev".into(),
+            server_url: vkey_core::config::DEFAULT_SERVER_URL.into(),
+            key_count: 1,
+            item_count: 2,
+            cache_bytes: 2048,
+            agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+            },
+            windows_hello_available: true,
+            windows_hello_enabled: true,
+            has_dpapi_wrapped_key: true,
+            session_monitor_active: true,
+            update: vkey_ipc::UpdateInfo {
+                current_version: "0.1.0".into(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            },
+        });
+
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(st, view, (1040.0, 680.0), env);
+        rt.frame(0.0);
+
+        let (cx, cy) = rt.find("btn-clear-cache").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.confirm_clear_cache);
+        assert!(!rt.state.confirm_logout);
+
+        let (lx, ly) = rt.find("btn-logout").unwrap();
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.confirm_clear_cache);
+        assert!(rt.state.confirm_logout);
+
+        let (kx, ky) = rt.find("btn-cancel-logout").unwrap();
+        rt.pointer_down(kx, ky);
+        rt.pointer_up(kx, ky);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.confirm_logout);
+    }
+
+    #[test]
+    fn global_shortcuts_ctrl_k_and_escape_work() {
+        let mut st = sample_state(Screen::Vault);
+        let mut tx = Tx::default();
+        let ctrl_k = KeyEvent {
+            key: Key::Command('k'),
+            mods: rune::Mods::default(),
+        };
+        assert!(handle_global_key(&mut st, &ctrl_k, &mut tx));
+
+        st.search_input = single_line_edit("abc", false);
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        assert!(handle_global_key(&mut st, &esc, &mut tx));
+        assert!(st.search_input.text.is_empty());
     }
 }

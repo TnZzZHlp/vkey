@@ -1,18 +1,20 @@
 //! 1:1 Rune implementation of Stitch `screens/settings/Settings.html`.
 
 use crate::components::{
-    avatar_circle, brand_badge, card, destructive_btn, divider_h, divider_v, icon_btn,
-    secondary_btn, sync_status_pill, toggle_switch,
+    avatar_circle, brand_badge, card, destructive_btn_opt, divider_h, divider_v, feedback_banner,
+    icon_btn, icon_btn_opt, secondary_btn, secondary_btn_opt, status_dot, sync_status_pill,
+    toggle_switch,
 };
 use crate::icons::{self, ic};
 use crate::theme::{
     BODY_SM, GUTTER_LG, GUTTER_MD, GUTTER_SM, GUTTER_XS, HEADLINE_MD, LABEL_LG, LABEL_SM, MONO_SM,
-    Palette, R_DEFAULT, R_SM, TITLE_MD,
+    Palette, R_DEFAULT, R_FULL, R_SM, TITLE_MD,
 };
-use crate::{Screen, UiState};
+use crate::{AsyncRpcKind, Screen, UiState};
 use rune::tok::motion;
-use rune::{El, col, el, row, text};
+use rune::{El, ScrollSpec, col, el, row, text};
 use vkey_core::{LockTimeout, ThemeMode};
+use vkey_ipc::AgentPipeStatus;
 
 fn setting_row(left: El, right: El) -> El {
     row()
@@ -37,6 +39,13 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn view_settings(s: &UiState, p: &Palette) -> El {
+    let any_busy = s.busy_label.is_some();
+    let daemon_disconnected = s.status.is_none();
+    let rpc_disabled = any_busy || daemon_disconnected;
+    let sync_busy = s.is_busy_with(AsyncRpcKind::Sync);
+    let check_busy = s.is_busy_with(AsyncRpcKind::CheckUpdate);
+    let apply_busy = s.is_busy_with(AsyncRpcKind::ApplyUpdate);
+
     // 1. Global Toolbar matching `Settings.html`
     let left_hdr = row()
         .gap(GUTTER_MD)
@@ -47,11 +56,12 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
             Some(&icons::ARROW_BACK),
             p,
             |st: &mut UiState| {
-                st.screen = if st.verify_active_session() {
+                let target = if st.verify_active_session() {
                     Screen::Vault
                 } else {
                     Screen::Unlock
                 };
+                st.navigate_to(target);
             },
         ))
         .child(divider_v(p, 20.0))
@@ -65,14 +75,45 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 .child(text("设置").font(TITLE_MD).color(p.on_surface)),
         );
 
+    let (pill_label, pill_dot) = if sync_busy {
+        ("正在同步…".to_string(), p.warning)
+    } else if check_busy {
+        ("正在检查更新…".to_string(), p.warning)
+    } else if apply_busy {
+        ("正在应用更新…".to_string(), p.warning)
+    } else {
+        match &s.status {
+            None => ("后台未连接".to_string(), p.error),
+            Some(st) => match &st.agent_pipe {
+                AgentPipeStatus::Listening { .. } => ("后台常驻中".to_string(), p.secondary),
+                AgentPipeStatus::Conflict { .. } => ("SSH 管道冲突".to_string(), p.error),
+                AgentPipeStatus::Error { .. } => ("SSH 管道异常".to_string(), p.error),
+            },
+        }
+    };
+
     let right_hdr = row()
         .gap(GUTTER_SM)
         .center_y()
-        .child(sync_status_pill(p, "后台常驻中".into(), p.secondary))
-        .child(icon_btn("set-sync", "立即同步", &icons::SYNC, p, UiState::do_sync))
-        .child(icon_btn("set-lock", "锁定保险库", &icons::LOCK, p, UiState::do_lock));
+        .child(sync_status_pill(p, pill_label, pill_dot))
+        .child(icon_btn_opt(
+            "set-sync",
+            "立即同步",
+            &icons::SYNC,
+            rpc_disabled,
+            p,
+            UiState::do_sync,
+        ))
+        .child(icon_btn(
+            "set-lock",
+            "锁定保险库",
+            &icons::LOCK,
+            p,
+            UiState::do_lock,
+        ));
 
     let toolbar = row()
+        .key("settings-toolbar")
         .w_full()
         .px(GUTTER_LG)
         .py(10.0)
@@ -96,33 +137,53 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .to_string();
 
     let account_card = card(p)
+        .key("settings-account-card")
         .child(setting_row(
             row()
+                .min_w(0.0)
+                .grow(1.0)
                 .gap(GUTTER_SM)
                 .center_y()
                 .child(avatar_circle(p, initials, 36.0, true))
                 .child(
                     col()
+                        .min_w(0.0)
+                        .grow(1.0)
                         .gap(2.0)
                         .child(text("当前账号").font(LABEL_LG).color(p.on_surface))
-                        .child(text(email).font(BODY_SM).color(p.on_surface_variant)),
+                        .child(
+                            text(email)
+                                .min_w(0.0)
+                                .truncate()
+                                .font(BODY_SM)
+                                .color(p.on_surface_variant),
+                        ),
                 ),
-            secondary_btn("set-switch-account", "切换账号", None, p, |st: &mut UiState| {
-                st.do_lock();
-                st.editing_account = true;
-                st.screen = Screen::Unlock;
-            }),
+            secondary_btn_opt(
+                "set-switch-account",
+                "切换账号",
+                None,
+                any_busy,
+                p,
+                |st: &mut UiState| {
+                    st.do_lock();
+                    st.editing_account = true;
+                },
+            ),
         ))
         .child(divider_h(p))
         .child(setting_row(
             text("服务器节点").font(LABEL_LG).color(p.on_surface),
-            el().px(10.0)
+            el().max_w(220.0)
+                .px(10.0)
                 .py(5.0)
                 .radius(R_DEFAULT)
                 .fill(p.surface_container_low)
                 .border(1.0, p.outline_variant)
                 .child(
                     text(s.config.server_url.clone())
+                        .min_w(0.0)
+                        .truncate()
                         .font(MONO_SM)
                         .color(p.on_surface),
                 ),
@@ -130,10 +191,11 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .child(divider_h(p))
         .child(setting_row(
             text("手动同步保险库").font(LABEL_LG).color(p.on_surface),
-            secondary_btn(
+            secondary_btn_opt(
                 "set-manual-sync",
-                "立即同步",
+                if sync_busy { "同步中…" } else { "立即同步" },
                 Some(&icons::SYNC),
+                rpc_disabled,
                 p,
                 UiState::do_sync,
             ),
@@ -158,11 +220,16 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
             } else {
                 p.surface_container_low
             })
+            .hover_fill(if active {
+                p.surface_container_lowest
+            } else {
+                p.hover_surface
+            })
+            .press_scale(0.97)
             .focusable(true)
             .motion(motion::SNAPPY)
             .on_press(move |st: &mut UiState| {
-                st.config.theme_mode = mode;
-                st.save_settings();
+                st.update_config(|cfg| cfg.theme_mode = mode);
             })
             .child(
                 text(mode.label())
@@ -180,6 +247,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
     }
 
     let appearance_card = card(p)
+        .key("settings-appearance-card")
         .child(setting_row(
             text("界面主题").font(LABEL_LG).color(p.on_surface),
             theme_group,
@@ -195,13 +263,53 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 s.config.launch_at_login,
                 p,
                 |st: &mut UiState| {
-                    st.config.launch_at_login = !st.config.launch_at_login;
-                    st.save_settings();
+                    st.update_config(|cfg| cfg.launch_at_login = !cfg.launch_at_login);
                 },
             ),
         ));
 
+    // SSH Agent Pipe Status Card
+    let (pipe_summary, pipe_ok) = match &s.status {
+        None => ("后台服务未连接".to_string(), false),
+        Some(st) => match &st.agent_pipe {
+            AgentPipeStatus::Listening { pipe_name } => (format!("已就绪 · {pipe_name}"), true),
+            AgentPipeStatus::Conflict { message, .. } => (message.clone(), false),
+            AgentPipeStatus::Error { message } => (message.clone(), false),
+        },
+    };
+    let pipe_card = card(p)
+        .key("settings-pipe-card")
+        .child(
+            row()
+                .w_full()
+                .px(GUTTER_MD)
+                .py(12.0)
+                .gap(GUTTER_SM)
+                .center_y()
+                .fill(if pipe_ok {
+                    p.surface_container_lowest
+                } else {
+                    p.error_container
+                })
+                .radius(R_DEFAULT)
+                .child(status_dot(if pipe_ok { p.secondary } else { p.error }))
+                .child(
+                    text(pipe_summary)
+                        .wrap_anywhere()
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .font(MONO_SM)
+                        .color(if pipe_ok {
+                            p.on_surface
+                        } else {
+                            p.on_error_container
+                        }),
+                ),
+        );
+
     let left_col = col()
+        .key("settings-left-col")
+        .min_w(0.0)
         .grow(1.0)
         .gap(GUTTER_LG)
         .child(
@@ -217,6 +325,13 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 .gap(GUTTER_SM)
                 .child(text("外观与行为").font(HEADLINE_MD).color(p.on_surface))
                 .child(appearance_card),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(GUTTER_SM)
+                .child(text("SSH Agent 管道").font(HEADLINE_MD).color(p.on_surface))
+                .child(pipe_card),
         );
 
     // 3. Right Column: Security & Locking + Data & Updates
@@ -236,12 +351,22 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 .px(8.0)
                 .py(4.0)
                 .radius(R_SM)
-                .fill(if active { p.primary } else { p.surface_container_low })
+                .fill(if active {
+                    p.primary
+                } else {
+                    p.surface_container_low
+                })
                 .border(1.0, if active { p.primary } else { p.outline_variant })
+                .hover_fill(if active {
+                    p.primary_hover
+                } else {
+                    p.hover_surface
+                })
+                .press_scale(0.96)
                 .focusable(true)
+                .motion(motion::SNAPPY)
                 .on_press(move |st: &mut UiState| {
-                    st.config.lock_timeout = preset;
-                    st.save_settings();
+                    st.update_config(|cfg| cfg.lock_timeout = preset);
                 })
                 .child(
                     text(short_label)
@@ -252,6 +377,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
     }
 
     let security_card = card(p)
+        .key("settings-security-card")
         .child(setting_row(
             text("自动锁定超时").font(LABEL_LG).color(p.on_surface),
             timeout_row,
@@ -267,8 +393,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 s.config.lock_on_session_lock,
                 p,
                 |st: &mut UiState| {
-                    st.config.lock_on_session_lock = !st.config.lock_on_session_lock;
-                    st.save_settings();
+                    st.update_config(|cfg| cfg.lock_on_session_lock = !cfg.lock_on_session_lock);
                 },
             ),
         ))
@@ -281,8 +406,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 s.config.lock_on_suspend,
                 p,
                 |st: &mut UiState| {
-                    st.config.lock_on_suspend = !st.config.lock_on_suspend;
-                    st.save_settings();
+                    st.update_config(|cfg| cfg.lock_on_suspend = !cfg.lock_on_suspend);
                 },
             ),
         ))
@@ -299,8 +423,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 s.config.windows_hello_enabled,
                 p,
                 |st: &mut UiState| {
-                    st.config.windows_hello_enabled = !st.config.windows_hello_enabled;
-                    st.save_settings();
+                    st.update_config(|cfg| cfg.windows_hello_enabled = !cfg.windows_hello_enabled);
                 },
             ),
         ))
@@ -315,8 +438,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 s.config.dpapi_auto_recover,
                 p,
                 |st: &mut UiState| {
-                    st.config.dpapi_auto_recover = !st.config.dpapi_auto_recover;
-                    st.save_settings();
+                    st.update_config(|cfg| cfg.dpapi_auto_recover = !cfg.dpapi_auto_recover);
                 },
             ),
         ));
@@ -331,48 +453,190 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .status
         .as_ref()
         .map(|st| format!("v{}", st.update.current_version))
-        .unwrap_or_else(|| "v0.1.0".into());
+        .unwrap_or_else(|| concat!("v", env!("CARGO_PKG_VERSION")).to_string());
+    let available_ver = s
+        .status
+        .as_ref()
+        .and_then(|st| st.update.available_version.clone());
+    let release_notes = s
+        .status
+        .as_ref()
+        .and_then(|st| st.update.release_notes.clone())
+        .filter(|n| !n.trim().is_empty());
+    let can_apply_update = s
+        .status
+        .as_ref()
+        .is_some_and(|st| st.update.ready_to_apply || st.update.available_version.is_some());
 
-    let danger_card = card(p)
+    let cache_action = if s.confirm_clear_cache {
+        row()
+            .key("cache-confirm-group")
+            .gap(GUTTER_XS)
+            .center_y()
+            .child(secondary_btn(
+                "btn-cancel-clear-cache",
+                "取消",
+                None,
+                p,
+                |st: &mut UiState| st.confirm_clear_cache = false,
+            ))
+            .child(destructive_btn_opt(
+                "btn-confirm-clear-cache",
+                "确认清除",
+                rpc_disabled,
+                p,
+                UiState::do_clear_cache,
+            ))
+    } else {
+        row().key("cache-action-group").child(secondary_btn_opt(
+            "btn-clear-cache",
+            "清除缓存",
+            None,
+            rpc_disabled,
+            p,
+            |st: &mut UiState| {
+                st.confirm_clear_cache = true;
+                st.confirm_logout = false;
+            },
+        ))
+    };
+
+    let logout_action = if s.confirm_logout {
+        row()
+            .key("logout-confirm-group")
+            .gap(GUTTER_XS)
+            .center_y()
+            .child(secondary_btn(
+                "btn-cancel-logout",
+                "取消",
+                None,
+                p,
+                |st: &mut UiState| st.confirm_logout = false,
+            ))
+            .child(destructive_btn_opt(
+                "btn-confirm-logout",
+                "确认退出",
+                rpc_disabled,
+                p,
+                UiState::do_logout,
+            ))
+    } else {
+        row().key("logout-action-group").child(destructive_btn_opt(
+            "btn-logout",
+            "退出登录",
+            rpc_disabled,
+            p,
+            |st: &mut UiState| {
+                st.confirm_logout = true;
+                st.confirm_clear_cache = false;
+            },
+        ))
+    };
+
+    let mut version_meta = row()
+        .gap(GUTTER_SM)
+        .center_y()
+        .child(text("应用版本").font(LABEL_LG).color(p.on_surface))
+        .child(text(version_str).font(MONO_SM).color(p.on_surface_variant));
+    if let Some(ver) = &available_ver {
+        version_meta = version_meta.child(
+            el().key("update-available-badge")
+                .px(GUTTER_SM)
+                .py(2.0)
+                .radius(R_FULL)
+                .fill(p.secondary_container)
+                .child(
+                    text(format!("新版本 v{ver}"))
+                        .font(MONO_SM)
+                        .color(p.on_secondary_container),
+                ),
+        );
+    }
+
+    let mut danger_card = card(p)
+        .key("settings-danger-card")
         .child(setting_row(
             row()
                 .gap(GUTTER_SM)
                 .center_y()
                 .child(text("本地加密缓存").font(LABEL_LG).color(p.on_surface))
                 .child(text(cache_size).font(MONO_SM).color(p.on_surface_variant)),
-            secondary_btn("btn-clear-cache", "清除缓存", None, p, UiState::do_clear_cache),
+            cache_action,
         ))
         .child(divider_h(p))
         .child(setting_row(
-            row()
+            text("启动时自动检查更新").font(LABEL_LG).color(p.on_surface),
+            toggle_switch(
+                "sw-auto-update",
+                "启动时自动检查更新",
+                s.config.auto_check_updates,
+                p,
+                |st: &mut UiState| {
+                    st.update_config(|cfg| cfg.auto_check_updates = !cfg.auto_check_updates);
+                },
+            ),
+        ))
+        .child(divider_h(p))
+        .child(
+            col()
+                .key("settings-version-row")
+                .w_full()
+                .px(GUTTER_MD)
+                .py(12.0)
                 .gap(GUTTER_SM)
-                .center_y()
-                .child(text("自动更新").font(LABEL_LG).color(p.on_surface))
-                .child(text(version_str).font(MONO_SM).color(p.on_surface_variant)),
-            row()
-                .gap(GUTTER_XS)
-                .child(secondary_btn(
-                    "btn-check-update",
-                    "检查更新",
-                    None,
-                    p,
-                    UiState::do_check_update,
-                ))
-                .child(secondary_btn(
-                    "btn-apply-update",
-                    "应用更新",
-                    None,
-                    p,
-                    UiState::do_apply_update,
-                )),
-        ))
-        .child(divider_h(p))
-        .child(setting_row(
-            text("退出当前账号").font(LABEL_LG).color(p.error),
-            destructive_btn("btn-logout", "退出登录", p, UiState::do_logout),
-        ));
+                .child(version_meta)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(GUTTER_XS)
+                        .child(secondary_btn_opt(
+                            "btn-check-update",
+                            if check_busy { "检查中…" } else { "检查更新" },
+                            None,
+                            rpc_disabled,
+                            p,
+                            UiState::do_check_update,
+                        ))
+                        .child(secondary_btn_opt(
+                            "btn-apply-update",
+                            if apply_busy { "更新中…" } else { "应用更新" },
+                            None,
+                            rpc_disabled || !can_apply_update,
+                            p,
+                            UiState::do_apply_update,
+                        )),
+                ),
+        );
+
+    if let Some(notes) = release_notes {
+        danger_card = danger_card.child(
+            el().key("update-release-notes")
+                .w_full()
+                .px(GUTTER_MD)
+                .py(GUTTER_SM)
+                .child(
+                    text(notes)
+                        .wrap()
+                        .w_full()
+                        .font(BODY_SM)
+                        .color(p.on_surface_variant),
+                ),
+        );
+    }
+
+    danger_card = danger_card
+        .child(divider_h(p).key("logout-div"))
+        .child(
+            setting_row(
+                text("退出当前账号").font(LABEL_LG).color(p.error),
+                logout_action,
+            )
+            .key("logout-row"),
+        );
 
     let right_col = col()
+        .key("settings-right-col")
+        .min_w(0.0)
         .grow(1.0)
         .gap(GUTTER_LG)
         .child(
@@ -386,35 +650,33 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
             col()
                 .w_full()
                 .gap(GUTTER_SM)
-                .child(text("数据与缓存").font(HEADLINE_MD).color(p.on_surface))
+                .child(text("数据与更新").font(HEADLINE_MD).color(p.on_surface))
                 .child(danger_card),
         );
 
     let mut content = col()
+        .key("settings-scroll-body")
         .w_full()
+        .min_h(0.0)
         .grow(1.0)
+        .scroll(ScrollSpec::default())
         .padding(GUTTER_LG)
         .gap(GUTTER_MD)
         .fill(p.surface);
 
     if let Some((is_err, msg)) = &s.banner {
-        let (bg, fg) = if *is_err {
-            (p.error_container, p.on_error_container)
-        } else {
-            (p.secondary_container, p.on_secondary_container)
-        };
-        content = content.child(
-            el().w_full()
-                .px(GUTTER_MD)
-                .py(GUTTER_SM)
-                .radius(R_DEFAULT)
-                .fill(bg)
-                .child(text(msg.clone()).wrap().w_full().font(LABEL_SM).color(fg)),
-        );
+        content = content.child(feedback_banner(
+            "settings-banner",
+            *is_err,
+            msg.clone(),
+            p,
+            |st: &mut UiState| st.banner = None,
+        ));
     }
 
     content = content.child(
         row()
+            .key("settings-grid")
             .w_full()
             .gap(GUTTER_LG)
             .child(left_col)
@@ -427,6 +689,6 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .h_full()
         .fill(p.surface)
         .child(toolbar)
-        .child(divider_h(p))
+        .child(divider_h(p).key("settings-toolbar-div"))
         .child(content)
 }

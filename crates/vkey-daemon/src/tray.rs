@@ -50,19 +50,10 @@ mod win_impl {
                 let _ = menu.append(&item_update);
                 let _ = menu.append(&item_quit);
 
-                // Minimal 16x16 RGBA solid emerald-teal shield icon embedded in-memory (1 KB).
-                let mut rgba = Vec::with_capacity(16 * 16 * 4);
-                for y in 0..16u8 {
-                    for x in 0..16u8 {
-                        let border = x == 0 || y == 0 || x == 15 || y == 15;
-                        if border {
-                            rgba.extend_from_slice(&[20, 184, 166, 255]);
-                        } else {
-                            rgba.extend_from_slice(&[15, 23, 42, 255]);
-                        }
-                    }
-                }
-                let icon = match Icon::from_rgba(rgba, 16, 16) {
+                // Embedded 32x32 transparent RGBA VKey brand icon (4 KB).
+                const TRAY_ICON_RGBA_32: &[u8] =
+                    include_bytes!("../../../assets/vkey-tray-32.rgba");
+                let icon = match Icon::from_rgba(TRAY_ICON_RGBA_32.to_vec(), 32, 32) {
                     Ok(i) => i,
                     Err(err) => {
                         error!(%err, "failed to create tray icon");

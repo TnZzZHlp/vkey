@@ -2,12 +2,6 @@
 
 use rune::{Color, El, Icon, icon};
 
-pub static SHIELD_LOCK: Icon = Icon {
-    name: "shield-lock",
-    view: 24.0,
-    body: r#"<path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><rect x="9" y="11" width="6" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10 11V9a2 2 0 0 1 4 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/>"#,
-};
-
 pub static LOCK: Icon = Icon {
     name: "lock",
     view: 24.0,
@@ -36,12 +30,6 @@ pub static FINGERPRINT: Icon = Icon {
     name: "fingerprint",
     view: 24.0,
     body: r#"<path d="M12 11a2 2 0 0 1 2 2c0 2.5-.5 5-2 7M8.5 11.5A4 4 0 0 1 16 13c0 2-.3 4.2-1.2 6M6 12a6 6 0 0 1 12 0c0 1.8-.2 3.6-.8 5.2M9.5 18.5c.6-1.4 1-3 1-5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
-};
-
-pub static USB: Icon = Icon {
-    name: "usb",
-    view: 24.0,
-    body: r#"<path d="M12 3v14M12 3l-2.5 3h5L12 3zM7 11v2a5 5 0 0 0 5 4M17 10v2a5 5 0 0 1-5 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="19" r="2" fill="currentColor"/>"#,
 };
 
 pub static SEARCH: Icon = Icon {
@@ -138,6 +126,24 @@ pub static CHECK_CIRCLE: Icon = Icon {
     name: "check-circle",
     view: 24.0,
     body: r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><polyline points="8.5 12.5 11 15 16 9.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static ALERT_CIRCLE: Icon = Icon {
+    name: "alert-circle",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="12" y1="8" x2="12" y2="12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="16" r="1" fill="currentColor"/>"#,
+};
+
+pub static CLOSE: Icon = Icon {
+    name: "close",
+    view: 24.0,
+    body: r#"<line x1="18" y1="6" x2="6" y2="18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="6" y1="6" x2="18" y2="18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+};
+
+pub static STAR_FILLED: Icon = Icon {
+    name: "star-filled",
+    view: 24.0,
+    body: r#"<polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.7 5.8 21 7 14.1 2 9.3 8.9 8.3 12 2" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>"#,
 };
 
 pub fn ic(i: &'static Icon, size: f32, color: Color) -> El {

@@ -10,3 +10,4 @@ tracing.workspace = true
 vkey-core.workspace = true
 vkey-ipc.workspace = true
 vkey-win.workspace = true
+zeroize.workspace = true
