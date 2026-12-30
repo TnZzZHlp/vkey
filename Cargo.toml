@@ -1,0 +1,138 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/vkey-core",
+    "crates/vkey-bw",
+    "crates/vkey-agent",
+    "crates/vkey-ipc",
+    "crates/vkey-win",
+    "crates/vkey-daemon",
+    "crates/vkey-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal crates
+vkey-core = { path = "crates/vkey-core" }
+vkey-bw = { path = "crates/vkey-bw" }
+vkey-agent = { path = "crates/vkey-agent" }
+vkey-ipc = { path = "crates/vkey-ipc" }
+vkey-win = { path = "crates/vkey-win" }
+vkey-daemon = { path = "crates/vkey-daemon" }
+vkey-ui = { path = "crates/vkey-ui" }
+
+# Pinned anomalyco/rune (dev branch — pre-1.0, keep all revs identical)
+rune = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80" }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4edb0dd250752346fdb8bce78de80", default-features = false, features = [
+    "runtime",
+    "net",
+    "tar-zst",
+    "sha",
+    "ed25519",
+] }
+
+# Async & serialization
+rand = "0.8"
+semver = "1"
+tokio = { version = "1", features = [
+    "rt",
+    "net",
+    "io-util",
+    "time",
+    "sync",
+    "macros",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Crypto & SSH
+zeroize = { version = "1.8", features = ["derive"] }
+base64 = "0.22"
+hex = "0.4"
+subtle = "2.6"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+pbkdf2 = { version = "0.12", features = ["hmac", "sha2"] }
+argon2 = "0.5"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+] }
+ssh-key = { version = "0.6", features = ["ed25519", "rsa", "std", "alloc"] }
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+rsa = { version = "0.9", features = ["sha1", "sha2"] }
+signature = "2"
+uuid = { version = "1", features = ["v4"] }
+
+# Windows platform
+tray-icon = "0.19"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Security_Credentials_UI",
+    "Win32_System_WinRT",
+    "Win32_System_Com",
+] }
+
+[package]
+name = "vkey"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vkey-core.workspace = true
+vkey-daemon.workspace = true
+vkey-ui.workspace = true
+vkey-win.workspace = true
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = "z"   # 最小包体；若优先兼顾 KDF 与签名性能可改为 "s"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+style = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+all = { level = "warn", priority = -1 }
+
+cargo_common_metadata = "allow"
+multiple_crate_versions = "allow"
+missing_errors_doc = "allow"
+similar_names = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"

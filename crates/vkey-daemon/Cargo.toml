@@ -1,0 +1,33 @@
+[package]
+name = "vkey-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rune-update.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+vkey-agent.workspace = true
+vkey-bw.workspace = true
+vkey-core.workspace = true
+vkey-ipc.workspace = true
+vkey-win.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tray-icon.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true

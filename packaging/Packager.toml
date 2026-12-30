@@ -1,0 +1,14 @@
+name = "vkey"
+product-name = "vkey"
+version = "0.1.0"
+identifier = "dev.vkey.ssh-agent"
+description = "Lightweight Windows Bitwarden SSH Agent powered by Rust and Rune"
+out-dir = "../target/packager"
+formats = ["nsis"]
+
+[[binaries]]
+path = "vkey.exe"
+main = true
+
+[nsis]
+install-mode = "currentUser"

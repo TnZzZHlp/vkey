@@ -1,0 +1,34 @@
+; Inno Setup user-level installer for vkey (%LOCALAPPDATA%, no UAC required)
+#define MyAppName "vkey"
+#define MyAppVersion "0.1.0"
+#define MyAppExeName "vkey.exe"
+
+[Setup]
+AppId={{8D7E6BFC-373C-9055-F249-40F921454DCC}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+DefaultDirName={localappdata}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+PrivilegesRequired=lowest
+OutputBaseFilename=vkey-{#MyAppVersion}-windows-x86_64-setup
+Compression=lzma2/ultra64
+SolidCompression=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+
+[Files]
+Source: "..\target\x86_64-pc-windows-msvc\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Tasks]
+Name: "desktopicon"; Description: "创建桌面快捷方式"; Flags: unchecked
+Name: "autostart"; Description: "开机自动启动（静默驻留托盘）"; Flags: unchecked
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "vkey"; ValueData: """{app}\{#MyAppExeName}"" --background --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--background --minimized"; Description: "启动 vkey"; Flags: nowait postinstall skipifsilent
