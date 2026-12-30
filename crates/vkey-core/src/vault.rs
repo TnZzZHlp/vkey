@@ -1,10 +1,13 @@
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
+use sha2::{Sha256, Sha512};
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha1 = Hmac<Sha1>;
+type HmacSha256 = Hmac<Sha256>;
+type HmacSha512 = Hmac<Sha512>;
 
 /// Bitwarden cipher item types (1 = Login, 2 = SecureNote, 3 = Card, 4 = Identity, 5 = SshKey).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +88,41 @@ pub struct VaultItem {
     pub ssh_public_key: Option<String>,
 }
 
+/// Non-secret vault item metadata returned by `ListVault` so the UI never holds bulk plaintext secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultItemSummary {
+    pub id: String,
+    pub kind: VaultItemKind,
+    pub name: String,
+    pub subtitle: String,
+    pub avatar_initials: String,
+    pub folder_id: Option<String>,
+    pub favorite: bool,
+    pub has_totp: bool,
+    pub ssh_algorithm: Option<String>,
+    pub ssh_fingerprint: Option<String>,
+    pub ssh_public_key: Option<String>,
+    pub revision_date: Option<String>,
+}
+
 impl VaultItem {
+    pub fn summary(&self) -> VaultItemSummary {
+        VaultItemSummary {
+            id: self.id.clone(),
+            kind: self.kind,
+            name: self.name.clone(),
+            subtitle: self.subtitle(),
+            avatar_initials: self.avatar_initials(),
+            folder_id: self.folder_id.clone(),
+            favorite: self.favorite,
+            has_totp: self.has_totp(),
+            ssh_algorithm: self.ssh_algorithm.clone(),
+            ssh_fingerprint: self.ssh_fingerprint.clone(),
+            ssh_public_key: self.ssh_public_key.clone(),
+            revision_date: self.revision_date.clone(),
+        }
+    }
+
     pub fn subtitle(&self) -> String {
         match self.kind {
             VaultItemKind::Login => self
@@ -158,7 +195,13 @@ pub fn compute_totp_at(secret_or_uri: &str, unix_secs: u64) -> Option<(String, u
 
     let mut period = 30u64;
     let mut digits = 6u32;
+    let mut alg = "SHA1";
     let secret_b32 = if let Some(rest) = trimmed.strip_prefix("otpauth://") {
+        // Strictly require `otpauth://totp/...` (reject `hotp` and unknown types).
+        let rest_lower = rest.to_ascii_lowercase();
+        if !rest_lower.starts_with("totp/") {
+            return None;
+        }
         let query = rest.split_once('?')?.1;
         let mut sec = None;
         for pair in query.split('&') {
@@ -179,6 +222,14 @@ pub fn compute_totp_at(secret_or_uri: &str, unix_secs: u64) -> Option<(String, u
                             }
                         }
                     }
+                    "algorithm" => {
+                        alg = match v.to_ascii_uppercase().as_str() {
+                            "SHA1" => "SHA1",
+                            "SHA256" => "SHA256",
+                            "SHA512" => "SHA512",
+                            _ => return None,
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -188,21 +239,40 @@ pub fn compute_totp_at(secret_or_uri: &str, unix_secs: u64) -> Option<(String, u
         trimmed
     };
 
-    let key = decode_base32(secret_b32)?;
+    let key = Zeroizing::new(decode_base32(secret_b32)?);
     if key.is_empty() {
         return None;
     }
 
     let counter = unix_secs / period;
     let remaining = period - (unix_secs % period);
-    let mut mac = HmacSha1::new_from_slice(&key).ok()?;
-    mac.update(&counter.to_be_bytes());
-    let hash = mac.finalize().into_bytes();
-    let offset = (hash[19] & 0x0f) as usize;
-    let bin = ((u32::from(hash[offset]) & 0x7f) << 24)
-        | (u32::from(hash[offset + 1]) << 16)
-        | (u32::from(hash[offset + 2]) << 8)
-        | u32::from(hash[offset + 3]);
+    let msg = counter.to_be_bytes();
+    let hash_bytes: Zeroizing<Vec<u8>> = match alg {
+        "SHA1" => {
+            let mut mac = HmacSha1::new_from_slice(&key).ok()?;
+            mac.update(&msg);
+            Zeroizing::new(mac.finalize().into_bytes().to_vec())
+        }
+        "SHA256" => {
+            let mut mac = HmacSha256::new_from_slice(&key).ok()?;
+            mac.update(&msg);
+            Zeroizing::new(mac.finalize().into_bytes().to_vec())
+        }
+        "SHA512" => {
+            let mut mac = HmacSha512::new_from_slice(&key).ok()?;
+            mac.update(&msg);
+            Zeroizing::new(mac.finalize().into_bytes().to_vec())
+        }
+        _ => return None,
+    };
+    let offset = (*hash_bytes.last()? & 0x0f) as usize;
+    if offset + 4 > hash_bytes.len() {
+        return None;
+    }
+    let bin = ((u32::from(hash_bytes[offset]) & 0x7f) << 24)
+        | (u32::from(hash_bytes[offset + 1]) << 16)
+        | (u32::from(hash_bytes[offset + 2]) << 8)
+        | u32::from(hash_bytes[offset + 3]);
     let modulo = 10u32.pow(digits);
     let code = bin % modulo;
     let formatted = if digits == 6 {
@@ -249,10 +319,21 @@ mod tests {
         assert_eq!(rem, 1);
 
         let (uri_code, _) = compute_totp_at(
-            "otpauth://totp/Example:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=30&digits=6",
+            "otpauth://totp/Example:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=30&digits=6&algorithm=SHA1",
             59,
         )
         .unwrap();
         assert_eq!(uri_code, "287 082");
+
+        // Reject HOTP URIs
+        assert!(compute_totp_at("otpauth://hotp/Example:alice?secret=GEZDGNBVGY3TQOJQ", 59).is_none());
+
+        // RFC 6238 SHA-256 test secret "12345678901234567890123456789012" at t=59 -> 8-digit 46119246
+        let (sha256_code, _) = compute_totp_at(
+            "otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&digits=8&algorithm=SHA256",
+            59,
+        )
+        .unwrap();
+        assert_eq!(sha256_code, "46119246");
     }
 }

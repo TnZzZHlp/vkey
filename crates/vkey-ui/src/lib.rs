@@ -9,9 +9,10 @@ mod screen_unlock;
 mod screen_vault;
 mod theme;
 
-use rune::{AppSpec, Cx, El, TextEdit};
+use rune::{AppSpec, Cx, El, TextEdit, Tx, Waker};
+use std::time::{Duration, Instant};
 use theme::Palette;
-use vkey_core::{VaultFolder, VaultItem, VaultItemKind, VkeyConfig};
+use vkey_core::{VaultFolder, VaultItem, VaultItemKind, VaultItemSummary, VkeyConfig};
 use vkey_ipc::{DaemonStatus, RpcRequest, RpcResponse, SecretString, control_pipe_name, send_ctl_request};
 use vkey_win::pipe::current_user_sid;
 
@@ -43,10 +44,13 @@ pub struct UiState {
     pub(crate) ctl_pipe: Option<String>,
     pub(crate) screen: Screen,
     pub(crate) status: Option<DaemonStatus>,
+    pub(crate) active_session_id: Option<u64>,
+    pub(crate) last_session_check: Instant,
     pub(crate) folders: Vec<VaultFolder>,
-    pub(crate) items: Vec<VaultItem>,
+    pub(crate) items: Vec<VaultItemSummary>,
     pub(crate) filter: VaultFilter,
     pub(crate) selected_item_id: Option<String>,
+    pub(crate) selected_detail: Option<VaultItem>,
     pub(crate) search_input: TextEdit,
     pub(crate) detail_password_revealed: bool,
     pub(crate) copy_toast: Option<String>,
@@ -72,10 +76,13 @@ impl Default for UiState {
             ctl_pipe,
             screen: Screen::Unlock,
             status: None,
+            active_session_id: None,
+            last_session_check: Instant::now(),
             folders: Vec::new(),
             items: Vec::new(),
             filter: VaultFilter::All,
             selected_item_id: None,
+            selected_detail: None,
             search_input: single_line_edit("", false),
             detail_password_revealed: false,
             copy_toast: None,
@@ -111,20 +118,79 @@ impl UiState {
         self.server_url_input = single_line_edit(url, false);
     }
 
-    pub fn refresh_from_daemon(&mut self) {
+    pub(crate) fn wipe_vault_view(&mut self) {
+        self.folders.clear();
+        self.items.clear();
+        self.selected_item_id = None;
+        self.selected_detail = None;
+        self.active_session_id = None;
+        self.detail_password_revealed = false;
+        self.copy_toast = None;
+        self.screen = Screen::Unlock;
+    }
+
+    /// Revalidates that the daemon is still unlocked under the exact same `session_id`
+    /// before revealing or copying any sensitive credential. Fails closed by wiping the UI
+    /// if the daemon was locked externally (inactivity/tray/session lock) or terminated.
+    pub(crate) fn verify_active_session(&mut self) -> bool {
+        self.last_session_check = Instant::now();
         match self.rpc(RpcRequest::Status) {
+            Ok(RpcResponse::Status(st))
+                if st.unlocked && st.session_id.is_some() && st.session_id == self.active_session_id =>
+            {
+                self.status = Some(st);
+                true
+            }
             Ok(RpcResponse::Status(st)) => {
-                if st.unlocked && self.screen == Screen::Unlock {
-                    self.screen = Screen::Vault;
-                } else if !st.unlocked && self.screen == Screen::Vault {
-                    self.screen = Screen::Unlock;
+                self.wipe_vault_view();
+                self.status = Some(st);
+                self.banner = Some((true, "后台保险库已锁定或会话已变更，请重新解锁".into()));
+                false
+            }
+            Ok(RpcResponse::Error { message }) | Err(message) => {
+                self.wipe_vault_view();
+                self.status = None;
+                self.banner = Some((true, message));
+                false
+            }
+            _ => {
+                self.wipe_vault_view();
+                false
+            }
+        }
+    }
+
+    pub fn refresh_from_daemon(&mut self) {
+        let unlocked = match self.rpc(RpcRequest::Status) {
+            Ok(RpcResponse::Status(st)) => {
+                let is_unlocked = st.unlocked;
+                if !is_unlocked {
+                    self.wipe_vault_view();
+                } else {
+                    if self.active_session_id != st.session_id {
+                        self.selected_detail = None;
+                        self.detail_password_revealed = false;
+                    }
+                    self.active_session_id = st.session_id;
+                    if self.screen == Screen::Unlock {
+                        self.screen = Screen::Vault;
+                    }
                 }
                 self.status = Some(st);
+                is_unlocked
             }
-            Ok(RpcResponse::Error { message }) => self.banner = Some((true, message)),
-            Err(e) => self.banner = Some((true, e)),
-            _ => {}
-        }
+            Ok(RpcResponse::Error { message }) | Err(message) => {
+                // Fail closed: wipe any sensitive state held in UI if daemon status cannot be verified.
+                self.wipe_vault_view();
+                self.status = None;
+                self.banner = Some((true, message));
+                return;
+            }
+            _ => {
+                self.wipe_vault_view();
+                return;
+            }
+        };
 
         if let Ok(RpcResponse::Settings(cfg)) = self.rpc(RpcRequest::GetSettings) {
             self.server_url_input = single_line_edit(&cfg.server_url, false);
@@ -135,14 +201,28 @@ impl UiState {
             self.config = cfg;
         }
 
-        if let Ok(RpcResponse::Vault { folders, items }) = self.rpc(RpcRequest::ListVault) {
-            self.folders = folders;
-            self.items = items;
-            self.ensure_valid_selection();
+        if !unlocked {
+            return;
+        }
+
+        match self.rpc(RpcRequest::ListVault) {
+            Ok(RpcResponse::Vault { folders, items }) => {
+                self.folders = folders;
+                self.items = items;
+                self.selected_detail = None;
+                self.ensure_valid_selection();
+            }
+            Ok(RpcResponse::Error { message }) | Err(message) => {
+                self.wipe_vault_view();
+                self.banner = Some((true, message));
+            }
+            _ => {
+                self.wipe_vault_view();
+            }
         }
     }
 
-    pub(crate) fn filtered_items(&self) -> Vec<&VaultItem> {
+    pub(crate) fn filtered_items(&self) -> Vec<&VaultItemSummary> {
         let q = self.search_input.text.trim().to_lowercase();
         self.items
             .iter()
@@ -156,12 +236,7 @@ impl UiState {
                 if q.is_empty() {
                     return true;
                 }
-                item.name.to_lowercase().contains(&q)
-                    || item.subtitle().to_lowercase().contains(&q)
-                    || item
-                        .notes
-                        .as_deref()
-                        .is_some_and(|n| n.to_lowercase().contains(&q))
+                item.name.to_lowercase().contains(&q) || item.subtitle.to_lowercase().contains(&q)
             })
             .collect()
     }
@@ -192,13 +267,48 @@ impl UiState {
             .is_some_and(|id| visible_ids.contains(id));
         if !valid {
             self.selected_item_id = visible_ids.into_iter().next();
+            self.selected_detail = None;
             self.detail_password_revealed = false;
+        }
+        self.load_selected_detail();
+    }
+
+    pub(crate) fn select_item(&mut self, id: String) {
+        self.selected_item_id = Some(id);
+        self.selected_detail = None;
+        self.detail_password_revealed = false;
+        self.copy_toast = None;
+        self.load_selected_detail();
+    }
+
+    pub(crate) fn load_selected_detail(&mut self) {
+        let Some(id) = self.selected_item_id.clone() else {
+            self.selected_detail = None;
+            return;
+        };
+        if self.selected_detail.as_ref().is_some_and(|d| d.id == id) {
+            return;
+        }
+        if self.status.as_ref().is_none_or(|st| !st.unlocked) {
+            return;
+        }
+        match self.rpc(RpcRequest::GetVaultItem { id }) {
+            Ok(RpcResponse::VaultItem(item)) => {
+                self.selected_detail = Some(item);
+            }
+            Ok(RpcResponse::Error { message }) | Err(message) => {
+                // Fail closed: if daemon locked or rejected reveal, wipe UI vault view immediately.
+                self.wipe_vault_view();
+                self.banner = Some((true, message));
+            }
+            _ => {
+                self.selected_detail = None;
+            }
         }
     }
 
     pub(crate) fn selected_item(&self) -> Option<&VaultItem> {
-        let id = self.selected_item_id.as_deref()?;
-        self.items.iter().find(|i| i.id == id)
+        self.selected_detail.as_ref()
     }
 
     pub(crate) fn do_login(&mut self) {
@@ -253,13 +363,15 @@ impl UiState {
         match self.rpc(RpcRequest::Lock) {
             Ok(RpcResponse::Ok { message }) => {
                 self.banner = Some((false, message));
-                self.items.clear();
-                self.folders.clear();
-                self.selected_item_id = None;
+                self.wipe_vault_view();
                 self.screen = Screen::Unlock;
                 self.refresh_from_daemon();
             }
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
+            Ok(RpcResponse::Error { message }) | Err(message) => {
+                self.wipe_vault_view();
+                self.screen = Screen::Unlock;
+                self.banner = Some((true, message));
+            }
             _ => {}
         }
     }
@@ -280,7 +392,12 @@ impl UiState {
             config: self.config.clone(),
         }) {
             Ok(RpcResponse::Ok { message }) => self.banner = Some((false, message)),
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
+            Ok(RpcResponse::Error { message }) | Err(message) => {
+                if let Ok(RpcResponse::Settings(cfg)) = self.rpc(RpcRequest::GetSettings) {
+                    self.config = cfg;
+                }
+                self.banner = Some((true, message));
+            }
             _ => {}
         }
     }
@@ -299,9 +416,7 @@ impl UiState {
     pub(crate) fn do_logout(&mut self) {
         match self.rpc(RpcRequest::Logout) {
             Ok(RpcResponse::Ok { message }) => {
-                self.items.clear();
-                self.folders.clear();
-                self.selected_item_id = None;
+                self.wipe_vault_view();
                 self.editing_account = true;
                 self.screen = Screen::Unlock;
                 self.banner = Some((false, message));
@@ -347,14 +462,37 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     }
 }
 
+fn setup_session_watchdog(_s: &mut UiState, waker: Waker) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            waker();
+        }
+    });
+}
+
+fn poll_session_watchdog(s: &mut UiState, _now: f64, _tx: &mut Tx) -> bool {
+    let has_live_session =
+        s.active_session_id.is_some() || s.selected_detail.is_some() || !s.items.is_empty();
+    if has_live_session && s.last_session_check.elapsed() >= Duration::from_secs(2) {
+        if !s.verify_active_session() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Launches the on-demand Rune GPU window; returns (and terminates `vkey-ui`) when the window closes.
 pub fn run() {
-    rune::run(AppSpec::<UiState>::new(
+    let mut spec = AppSpec::<UiState>::new(
         "VKey — Bitwarden & SSH Agent",
         (1040.0, 680.0),
         UiState::default,
         view,
-    ));
+    );
+    spec.setup = Some(setup_session_watchdog);
+    spec.poll = Some(poll_session_watchdog);
+    rune::run(spec);
 }
 
 #[cfg(test)]
@@ -416,14 +554,18 @@ mod tests {
             ssh_fingerprint: None,
             ssh_public_key: None,
         };
+        let summaries = vec![item_ssh.summary(), item_login.summary()];
         UiState {
             ctl_pipe: Some("/tmp/nonexistent-vkey-test.sock".into()),
             screen,
             status: None,
+            active_session_id: None,
+            last_session_check: Instant::now(),
             folders: vec![],
-            items: vec![item_ssh, item_login],
+            items: summaries,
             filter: VaultFilter::All,
             selected_item_id: Some("ssh-1".into()),
+            selected_detail: Some(item_ssh),
             search_input: single_line_edit("", false),
             detail_password_revealed: false,
             copy_toast: None,
@@ -483,5 +625,17 @@ mod tests {
         rt.pointer_up(sx, sy);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.screen, Screen::Settings);
+    }
+
+    #[test]
+    fn wipe_vault_view_clears_all_secrets_and_returns_to_unlock() {
+        let mut st = sample_state(Screen::Vault);
+        assert!(!st.items.is_empty());
+        assert!(st.selected_detail.is_some());
+        st.wipe_vault_view();
+        assert!(st.items.is_empty());
+        assert!(st.selected_detail.is_none());
+        assert!(st.selected_item_id.is_none());
+        assert_eq!(st.screen, Screen::Unlock);
     }
 }

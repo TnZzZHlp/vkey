@@ -3,8 +3,8 @@ use crate::kdf::{
     KdfConfig, KdfError, derive_master_key, derive_master_password_hash, stretch_master_key,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64_URL};
-use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{Client, Url, redirect};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
@@ -38,13 +38,40 @@ pub struct ServerEndpoints {
     pub api_base: String,
 }
 
+fn is_allowed_transport_url(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => match url.host_str() {
+            Some(host) if host.eq_ignore_ascii_case("localhost") => true,
+            Some(host) => {
+                let unbracketed = host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(host);
+                unbracketed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 impl ServerEndpoints {
     /// Resolves official Bitwarden cloud endpoints or self-hosted Vaultwarden/Bitwarden URLs.
+    /// Parses the URL and strictly rejects non-loopback plaintext `http://` or non-HTTP(S) schemes.
     pub fn from_server_url(raw: &str) -> Result<Self, BitwardenError> {
         let trimmed = raw.trim().trim_end_matches('/');
-        if trimmed.is_empty() || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
-        {
+        if trimmed.is_empty() {
             return Err(BitwardenError::InvalidUrl(raw.to_string()));
+        }
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| BitwardenError::InvalidUrl(format!("服务器地址格式无效 ({e}): {raw}")))?;
+        if !is_allowed_transport_url(&parsed) {
+            return Err(BitwardenError::InvalidUrl(format!(
+                "仅允许 https://（或本机 localhost/127.0.0.1/[::1]）服务器地址: {raw}"
+            )));
         }
         let lower = trimmed.to_lowercase();
         if lower == "https://vault.bitwarden.com" || lower == "https://bitwarden.com" {
@@ -215,6 +242,22 @@ impl BitwardenClient {
         let http = Client::builder()
             .user_agent("Bitwarden_Desktop/2025.12.0 (Windows; vkey/0.1.0)")
             .default_headers(headers)
+            .redirect(redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("too many redirects")
+                } else if !is_allowed_transport_url(attempt.url()) {
+                    attempt.error("redirect blocked: insecure non-HTTPS transport")
+                } else if attempt
+                    .previous()
+                    .iter()
+                    .any(|prev| prev.scheme() == "https")
+                    && attempt.url().scheme() != "https"
+                {
+                    attempt.error("redirect blocked: HTTPS downgrade prohibited")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()?;
         Ok(Self { http, endpoints })
     }

@@ -91,6 +91,8 @@ pub struct VkeyConfig {
     pub windows_hello_enabled: bool,
     /// Explicit opt-in DPAPI auto-recovery on startup (requires user acknowledgement of DPAPI risks).
     pub dpapi_auto_recover: bool,
+    /// Persisted flag set when the user explicitly locks the vault so a restart respects manual lock.
+    pub manually_locked: bool,
     pub launch_at_login: bool,
     /// Optional override for the SSH Agent named pipe (defaults to `\\.\pipe\openssh-ssh-agent`).
     pub pipe_name_override: Option<String>,
@@ -109,6 +111,7 @@ impl Default for VkeyConfig {
             lock_on_suspend: false,
             windows_hello_enabled: false,
             dpapi_auto_recover: true,
+            manually_locked: false,
             launch_at_login: false,
             pipe_name_override: None,
             auto_check_updates: true,

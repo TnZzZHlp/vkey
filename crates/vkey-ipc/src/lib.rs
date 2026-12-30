@@ -6,13 +6,13 @@ use std::io::{Read, Write};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use vkey_core::{SshKeySummary, VaultFolder, VaultItem, VkeyConfig};
+use vkey_core::{SshKeySummary, VaultFolder, VaultItem, VaultItemSummary, VkeyConfig};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Maximum IPC message size (1 MiB).
-pub const MAX_IPC_FRAME_LEN: usize = 1024 * 1024;
+/// Maximum IPC message size (2 MiB).
+pub const MAX_IPC_FRAME_LEN: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -40,30 +40,63 @@ pub fn control_pipe_name(user_sid: &str) -> String {
     }
 }
 
-/// Computes `HMAC-SHA256(key = ipc_token, msg = "vkey-ipc-server-v1" || client_nonce)` so the
-/// server proves possession of `ipc_token` WITHOUT the client ever transmitting `ipc_token` first.
-pub fn compute_server_proof(ipc_token: &str, client_nonce_hex: &str) -> String {
+/// Server proof: `HMAC-SHA256(key = ipc_token, msg = "vkey-ipc-server-v2:" || client_nonce || ":" || server_nonce)`.
+pub fn compute_server_proof(
+    ipc_token: &str,
+    client_nonce_hex: &str,
+    server_nonce_hex: &str,
+) -> String {
     let mut mac =
         HmacSha256::new_from_slice(ipc_token.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(b"vkey-ipc-server-v1:");
+    mac.update(b"vkey-ipc-server-v2:");
     mac.update(client_nonce_hex.as_bytes());
+    mac.update(b":");
+    mac.update(server_nonce_hex.as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// Verifies the server's HMAC proof in constant time.
-pub fn verify_server_proof(ipc_token: &str, client_nonce_hex: &str, server_proof_hex: &str) -> bool {
-    let expected = compute_server_proof(ipc_token, client_nonce_hex);
-    expected.len() == server_proof_hex.len()
-        && expected
-            .as_bytes()
-            .ct_eq(server_proof_hex.as_bytes())
-            .unwrap_u8()
-            == 1
+/// Client proof bound to BOTH nonces AND the exact serialized RPC payload bytes (never transmits raw `ipc_token`).
+pub fn compute_client_proof(
+    ipc_token: &str,
+    client_nonce_hex: &str,
+    server_nonce_hex: &str,
+    request_json: &str,
+) -> String {
+    let mut mac =
+        HmacSha256::new_from_slice(ipc_token.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(b"vkey-ipc-client-v2:");
+    mac.update(client_nonce_hex.as_bytes());
+    mac.update(b":");
+    mac.update(server_nonce_hex.as_bytes());
+    mac.update(b":");
+    mac.update(request_json.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
-/// Constant-time comparison for the per-session IPC authentication token.
-pub fn verify_ipc_token(expected: &str, provided: &str) -> bool {
-    expected.len() == provided.len() && expected.as_bytes().ct_eq(provided.as_bytes()).unwrap_u8() == 1
+pub fn verify_server_proof(
+    ipc_token: &str,
+    client_nonce_hex: &str,
+    server_nonce_hex: &str,
+    server_proof_hex: &str,
+) -> bool {
+    let expected = compute_server_proof(ipc_token, client_nonce_hex, server_nonce_hex);
+    ct_str_eq(&expected, server_proof_hex)
+}
+
+pub fn verify_client_proof(
+    ipc_token: &str,
+    client_nonce_hex: &str,
+    server_nonce_hex: &str,
+    request_json: &str,
+    client_proof_hex: &str,
+) -> bool {
+    let expected =
+        compute_client_proof(ipc_token, client_nonce_hex, server_nonce_hex, request_json);
+    ct_str_eq(&expected, client_proof_hex)
+}
+
+fn ct_str_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.as_bytes().ct_eq(b.as_bytes()).unwrap_u8() == 1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +122,8 @@ pub struct UpdateInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub unlocked: bool,
+    /// Monotonic daemon session identifier; changes on every unlock/lock so open UIs detect lock events.
+    pub session_id: Option<u64>,
     pub email: String,
     pub server_url: String,
     pub key_count: usize,
@@ -112,10 +147,11 @@ impl std::fmt::Debug for SecretString {
     }
 }
 
-/// Wire envelope for control IPC requests:
-/// - `Challenge` carries ONLY a random client nonce (no secret token!) so the client can verify
-///   the server's identity BEFORE transmitting `auth_token` or credentials.
-/// - `Call` carries the client's `auth_token` and the actual RPC request after server verification.
+/// Connection-bound, payload-authenticated mutual HMAC-SHA256 challenge-response wire envelope:
+/// 1. Client sends `Challenge { client_nonce }` (zero secret material).
+/// 2. Server generates fresh `server_nonce` and replies `ChallengeResponse { server_nonce, server_proof }`.
+/// 3. Client verifies `server_proof`, serializes `RpcRequest` to `request_json`, computes `client_proof`
+///    over `(client_nonce, server_nonce, request_json)`, and sends `Call { client_proof, request_json }`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcRequestEnvelope {
@@ -123,17 +159,21 @@ pub enum IpcRequestEnvelope {
         client_nonce: String,
     },
     Call {
-        auth_token: SecretString,
-        request: RpcRequest,
+        client_proof: String,
+        request_json: SecretString,
     },
 }
 
-/// Wire envelope for control IPC responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcResponseEnvelope {
-    ChallengeResponse { server_proof: String },
-    Response { response: RpcResponse },
+    ChallengeResponse {
+        server_nonce: String,
+        server_proof: String,
+    },
+    Response {
+        response: RpcResponse,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,7 +196,12 @@ pub enum RpcRequest {
     Lock,
     Sync,
     ListKeys,
+    /// Returns non-secret folder & item metadata summaries (no bulk plaintext secret export).
     ListVault,
+    /// Fetches the single selected item's detail on demand while the vault is unlocked.
+    GetVaultItem {
+        id: String,
+    },
     ClearCache,
     Logout,
     GetSettings,
@@ -168,7 +213,6 @@ pub enum RpcRequest {
     Shutdown,
 }
 
-/// Adjacently tagged RPC response so sequence variants (`Keys(Vec<...>)`) serialize cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 pub enum RpcResponse {
@@ -176,8 +220,9 @@ pub enum RpcResponse {
     Keys(Vec<SshKeySummary>),
     Vault {
         folders: Vec<VaultFolder>,
-        items: Vec<VaultItem>,
+        items: Vec<VaultItemSummary>,
     },
+    VaultItem(VaultItem),
     Settings(VkeyConfig),
     Update(UpdateInfo),
     Ok { message: String },
@@ -253,10 +298,7 @@ where
     Ok(serde_json::from_slice(&buf)?)
 }
 
-/// Executes a mutually-authenticated RPC over `stream`:
-/// 1. Sends a random 32-byte `Challenge` nonce (NO secret transmitted).
-/// 2. Verifies the server's `HMAC-SHA256(ipc_token, nonce)` proof in constant time.
-/// 3. Only AFTER server identity is cryptographically proven, transmits `auth_token` and `req`.
+/// Executes a true connection-bound mutual HMAC-SHA256 challenge-response RPC over `stream`.
 pub fn authenticated_call_sync<S>(
     stream: &mut S,
     auth_token: &str,
@@ -275,17 +317,26 @@ where
             client_nonce: client_nonce.clone(),
         },
     )?;
-    match challenge_resp {
-        IpcResponseEnvelope::ChallengeResponse { server_proof }
-            if verify_server_proof(auth_token, &client_nonce, &server_proof) => {}
+    let server_nonce = match challenge_resp {
+        IpcResponseEnvelope::ChallengeResponse {
+            server_nonce,
+            server_proof,
+        } if !server_nonce.is_empty()
+            && verify_server_proof(auth_token, &client_nonce, &server_nonce, &server_proof) =>
+        {
+            server_nonce
+        }
         _ => return Err(IpcError::AuthenticationFailed),
-    }
+    };
 
+    let request_json = SecretString(serde_json::to_string(&req)?);
+    let client_proof =
+        compute_client_proof(auth_token, &client_nonce, &server_nonce, &request_json.0);
     let call_resp = exchange_sync(
         stream,
         &IpcRequestEnvelope::Call {
-            auth_token: SecretString(auth_token.to_string()),
-            request: req,
+            client_proof,
+            request_json,
         },
     )?;
     match call_resp {
@@ -294,8 +345,6 @@ where
     }
 }
 
-/// Connects to the local `vkey-daemon` control pipe synchronously and runs challenge-response
-/// mutual authentication before sending the RPC request.
 pub fn send_ctl_request(
     pipe_path: &str,
     auth_token: &str,
@@ -325,29 +374,39 @@ mod tests {
         let token = "test-session-token-32bytes-hex";
 
         let srv = tokio::spawn(async move {
-            // 1. Challenge (no token sent by client)
             let env1: IpcRequestEnvelope = read_ipc_async(&mut server).await.unwrap().unwrap();
             let nonce = match env1 {
                 IpcRequestEnvelope::Challenge { client_nonce } => client_nonce,
                 _ => panic!("expected challenge"),
             };
-            let proof = compute_server_proof(token, &nonce);
+            let server_nonce = "cafebabe01234567".to_string();
+            let proof = compute_server_proof(token, &nonce, &server_nonce);
             write_ipc_async(
                 &mut server,
                 &IpcResponseEnvelope::ChallengeResponse {
+                    server_nonce: server_nonce.clone(),
                     server_proof: proof,
                 },
             )
             .await
             .unwrap();
 
-            // 2. Authenticated Call
             let env2: IpcRequestEnvelope = read_ipc_async(&mut server).await.unwrap().unwrap();
             match env2 {
                 IpcRequestEnvelope::Call {
-                    auth_token,
-                    request: RpcRequest::ListKeys,
-                } => assert!(verify_ipc_token(token, &auth_token.0)),
+                    client_proof,
+                    request_json,
+                } => {
+                    assert!(verify_client_proof(
+                        token,
+                        &nonce,
+                        &server_nonce,
+                        &request_json.0,
+                        &client_proof
+                    ));
+                    let req: RpcRequest = serde_json::from_str(&request_json.0).unwrap();
+                    assert!(matches!(req, RpcRequest::ListKeys));
+                }
                 _ => panic!("expected authenticated ListKeys"),
             }
             write_ipc_async(
@@ -376,19 +435,32 @@ mod tests {
         .await
         .unwrap();
         let ch_resp: IpcResponseEnvelope = read_ipc_async(&mut client).await.unwrap().unwrap();
-        match ch_resp {
-            IpcResponseEnvelope::ChallengeResponse { server_proof } => {
-                assert!(verify_server_proof(token, nonce, &server_proof));
-                assert!(!verify_server_proof("wrong-token", nonce, &server_proof));
+        let server_nonce = match ch_resp {
+            IpcResponseEnvelope::ChallengeResponse {
+                server_nonce,
+                server_proof,
+            } => {
+                assert!(verify_server_proof(token, nonce, &server_nonce, &server_proof));
+                assert!(!verify_server_proof("wrong-token", nonce, &server_nonce, &server_proof));
+                server_nonce
             }
             _ => panic!("expected ChallengeResponse"),
-        }
+        };
 
+        let request_json = SecretString(serde_json::to_string(&RpcRequest::ListKeys).unwrap());
+        let client_proof = compute_client_proof(token, nonce, &server_nonce, &request_json.0);
+        assert!(!verify_client_proof(
+            token,
+            nonce,
+            &server_nonce,
+            "{\"method\":\"lock\"}",
+            &client_proof
+        ));
         write_ipc_async(
             &mut client,
             &IpcRequestEnvelope::Call {
-                auth_token: SecretString(token.into()),
-                request: RpcRequest::ListKeys,
+                client_proof,
+                request_json,
             },
         )
         .await

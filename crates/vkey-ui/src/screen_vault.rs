@@ -40,6 +40,9 @@ fn copy_button(
         .focusable(true)
         .motion(motion::SNAPPY)
         .on_press(move |st: &mut UiState, tx: &mut Tx| {
+            if !st.verify_active_session() {
+                return;
+            }
             tx.copy(value.clone());
             st.copy_toast = Some(format!("已复制{toast_label}到剪贴板"));
         })
@@ -243,6 +246,9 @@ fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
                             .center()
                             .focusable(true)
                             .on_press(|st: &mut UiState| {
+                                if !st.verify_active_session() {
+                                    return;
+                                }
                                 st.detail_password_revealed = !st.detail_password_revealed;
                             })
                             .child(ic(
@@ -266,10 +272,32 @@ fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
                 body = body.child(cred_card);
             }
 
-            // Live TOTP Card
+            // Live TOTP Card (recomputes code fresh on click so copied code is never stale)
             if let Some(secret) = &item.totp_secret {
                 if let Some((code, rem)) = compute_totp_now(secret) {
-                    let raw_digits = code.replace(' ', "");
+                    let secret_for_copy = secret.clone();
+                    let copy_totp_btn = row()
+                        .key(format!("copy-totp-{}", item.id))
+                        .px(10.0)
+                        .py(6.0)
+                        .gap(GUTTER_XS)
+                        .center_y()
+                        .radius(R_DEFAULT)
+                        .fill(p.surface_container_low)
+                        .border(1.0, p.outline_variant)
+                        .focusable(true)
+                        .motion(motion::SNAPPY)
+                        .on_press(move |st: &mut UiState, tx: &mut Tx| {
+                            if !st.verify_active_session() {
+                                return;
+                            }
+                            if let Some((fresh, _)) = compute_totp_now(&secret_for_copy) {
+                                tx.copy(fresh.replace(' ', ""));
+                                st.copy_toast = Some("已复制验证码到剪贴板".into());
+                            }
+                        })
+                        .child(ic(&icons::COPY, 15.0, p.on_surface))
+                        .child(text("复制验证码").font(LABEL_SM).color(p.on_surface));
                     let totp_card = row()
                         .w_full()
                         .padding(GUTTER_MD)
@@ -299,14 +327,7 @@ fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
                                 )
                                 .child(text(code).font(MONO_LG).color(p.primary)),
                         )
-                        .child(copy_button(
-                            format!("copy-totp-{}", item.id),
-                            "复制验证码",
-                            raw_digits,
-                            "验证码",
-                            false,
-                            p,
-                        ));
+                        .child(copy_totp_btn);
                     body = body.child(totp_card);
                 }
             }
@@ -775,7 +796,7 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
                 .border(1.0, if selected { p.primary } else { p.outline_variant })
                 .center()
                 .child(
-                    text(item.avatar_initials())
+                    text(item.avatar_initials.clone())
                         .font(TITLE_MD)
                         .color(if selected { p.on_primary } else { p.on_surface }),
                 );
@@ -795,9 +816,7 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
                 })
                 .focusable(true)
                 .on_press(move |st: &mut UiState| {
-                    st.selected_item_id = Some(item_id.clone());
-                    st.detail_password_revealed = false;
-                    st.copy_toast = None;
+                    st.select_item(item_id.clone());
                 })
                 .child(
                     row()
@@ -810,7 +829,7 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
                                 .gap(2.0)
                                 .child(text(item.name.clone()).font(LABEL_LG).color(p.on_surface))
                                 .child(
-                                    text(item.subtitle())
+                                    text(item.subtitle.clone())
                                         .font(BODY_SM)
                                         .color(p.on_surface_variant),
                                 ),
@@ -819,7 +838,7 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
 
             let badge_txt = if item.kind == VaultItemKind::SshKey {
                 Some("SSH")
-            } else if item.has_totp() {
+            } else if item.has_totp {
                 Some("TOTP")
             } else {
                 None

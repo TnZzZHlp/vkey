@@ -6,4 +6,6 @@ pub mod vault;
 pub use config::{LockTimeout, ThemeMode, VkeyConfig};
 pub use lock::LockPolicy;
 pub use secret::{SshKeyEntry, SshKeySummary, UserSymmetricKey, VaultState};
-pub use vault::{VaultFolder, VaultItem, VaultItemKind, compute_totp_at, compute_totp_now};
+pub use vault::{
+    VaultFolder, VaultItem, VaultItemKind, VaultItemSummary, compute_totp_at, compute_totp_now,
+};

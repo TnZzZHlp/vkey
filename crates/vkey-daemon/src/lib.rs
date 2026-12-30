@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 use tracing::{error, info, warn};
 use vkey_bw::{BitwardenClient, BitwardenError, SyncResponse, extract_vault_data};
-use vkey_core::{LockPolicy, UserSymmetricKey, VaultState, VkeyConfig};
+use vkey_core::{LockPolicy, UserSymmetricKey, VaultItem, VaultState, VkeyConfig};
 use vkey_ipc::{
     AgentPipeStatus, DaemonStatus, IpcRequestEnvelope, IpcResponseEnvelope, RpcRequest,
     RpcResponse, UpdateInfo, compute_server_proof, control_pipe_name, read_ipc_async,
-    verify_ipc_token, write_ipc_async,
+    verify_client_proof, write_ipc_async,
 };
 use vkey_win::hello::{
     dpapi_protect, dpapi_unprotect, is_windows_hello_available, request_windows_hello,
@@ -28,7 +28,7 @@ use vkey_win::session::{
     SystemEvent, daemon_hwnd, is_session_monitor_active, spawn_session_monitor,
 };
 use vkey_win::startup::set_launch_at_login;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::tray::{TrayCommand, spawn_tray};
 use crate::updater::{
@@ -38,24 +38,29 @@ use crate::updater::{
 
 /// DPAPI-protected recovery bundle stored in `%LOCALAPPDATA%\vkey\wrapped_key.dpapi`.
 /// Never stores plaintext master passwords; restores both `UserSymmetricKey` and session token
-/// so unlocking once via Windows Hello enables both SSH signing and Vault Sync until next lock.
-#[derive(Serialize, Deserialize)]
+/// bound to the owning `(server_url, email)` account so unlocking once via Windows Hello
+/// enables both SSH signing and Vault Sync until next lock.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct DpapiSessionBundle {
     user_key_b64: String,
     access_token: String,
     server_url: String,
+    #[serde(default)]
+    email: String,
 }
 
 fn protect_session_bundle(
     user_key: &UserSymmetricKey,
     access_token: &str,
     server_url: &str,
+    email: &str,
 ) -> Result<Vec<u8>, vkey_win::WinError> {
     let raw_key = user_key.to_bytes();
     let bundle = DpapiSessionBundle {
         user_key_b64: B64.encode(&*raw_key),
         access_token: access_token.to_string(),
         server_url: server_url.to_string(),
+        email: email.to_string(),
     };
     let json = Zeroizing::new(
         serde_json::to_vec(&bundle).map_err(|e| vkey_win::WinError::Api(e.to_string()))?,
@@ -65,19 +70,18 @@ fn protect_session_bundle(
 
 fn unprotect_session_bundle(
     blob: &[u8],
-    fallback_server_url: &str,
-) -> Result<(UserSymmetricKey, Zeroizing<String>, String), String> {
+) -> Result<(UserSymmetricKey, Zeroizing<String>, String, String), String> {
     let plain = dpapi_unprotect(blob).map_err(|e| {
         format!("DPAPI 解密失败（若重置过账户密码请使用主密码重新登录）: {e}")
     })?;
-    // Support both the JSON bundle format and legacy raw 64-byte user_key blobs.
-    if plain.len() == 64 {
-        if let Some(uk) = UserSymmetricKey::from_bytes(&plain) {
-            return Ok((uk, Zeroizing::new(String::new()), fallback_server_url.to_string()));
-        }
+    let bundle: DpapiSessionBundle = serde_json::from_slice(&plain).map_err(|_| {
+        "检测到旧版或无效的 DPAPI 恢复数据，请使用主密码重新登录以迁移".to_string()
+    })?;
+    if bundle.email.trim().is_empty() || bundle.server_url.trim().is_empty() {
+        return Err(
+            "DPAPI 恢复数据缺少账号/服务器绑定，请使用主密码重新登录以迁移".to_string(),
+        );
     }
-    let bundle: DpapiSessionBundle = serde_json::from_slice(&plain)
-        .map_err(|_| "DPAPI 恢复数据格式无效，请使用主密码重新登录".to_string())?;
     let raw_key = Zeroizing::new(
         B64.decode(bundle.user_key_b64.trim())
             .map_err(|_| "DPAPI 密钥解码失败，请使用主密码重新登录".to_string())?,
@@ -86,13 +90,58 @@ fn unprotect_session_bundle(
         .ok_or_else(|| "DPAPI 密钥长度无效，请使用主密码重新登录".to_string())?;
     Ok((
         user_key,
-        Zeroizing::new(bundle.access_token),
-        if bundle.server_url.is_empty() {
-            fallback_server_url.to_string()
-        } else {
-            bundle.server_url
-        },
+        Zeroizing::new(bundle.access_token.clone()),
+        bundle.server_url.clone(),
+        bundle.email.clone(),
     ))
+}
+
+fn dpapi_bundle_matches_account(
+    bundle_email: &str,
+    bundle_server: &str,
+    cfg: &VkeyConfig,
+) -> bool {
+    let cfg_email = cfg.email.trim();
+    let cfg_server = cfg.server_url.trim().trim_end_matches('/');
+    if cfg_email.is_empty() || cfg_server.is_empty() {
+        return false;
+    }
+    let server_ok = bundle_server.trim().trim_end_matches('/') == cfg_server;
+    let email_ok = bundle_email.trim().eq_ignore_ascii_case(cfg_email);
+    server_ok && email_ok
+}
+
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut nonce = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vkey");
+    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", hex::encode(nonce)));
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn generate_session_id() -> u64 {
+    let mut bytes = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    u64::from_ne_bytes(bytes) | 1
 }
 
 struct DaemonShared {
@@ -105,7 +154,6 @@ struct DaemonShared {
     /// Monotonically incremented on every lock event so in-flight logins/unlocks/syncs
     /// started prior to a lock can never commit after the lock occurs.
     lock_generation: AtomicU64,
-    next_session_id: AtomicU64,
     lock_policy: Mutex<LockPolicy>,
     agent_pipe_status: Mutex<AgentPipeStatus>,
     update_info: Mutex<UpdateInfo>,
@@ -126,6 +174,19 @@ impl DaemonShared {
             vault.lock();
             info!(reason, "vault locked and sensitive memory zeroized");
         }
+    }
+
+    fn lock_vault_manual(&self, reason: &str) -> Result<(), String> {
+        let mut vault = self.vault.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        self.lock_generation.fetch_add(1, Ordering::SeqCst);
+        if vault.is_unlocked() {
+            vault.lock();
+            info!(reason, "vault manually locked and sensitive memory zeroized");
+        }
+        cfg.manually_locked = true;
+        cfg.save(&self.config_path)
+            .map_err(|e| format!("保存锁定状态失败: {e}"))
     }
 
     fn touch_activity(&self) {
@@ -151,6 +212,7 @@ impl DaemonShared {
             .unwrap_or(0);
         DaemonStatus {
             unlocked: vault.is_unlocked(),
+            session_id: vault.session_id(),
             email: cfg.email,
             server_url: cfg.server_url,
             key_count: vault.keys().len(),
@@ -220,7 +282,7 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
     let auto_check_updates = config.auto_check_updates;
     let needs_onboarding = config.email.trim().is_empty();
     let dpapi_auto_recover = config.dpapi_auto_recover;
-    let fallback_server_url = config.server_url.clone();
+    let manually_locked = config.manually_locked;
 
     let shared = Arc::new(DaemonShared {
         lock_policy: Mutex::new(LockPolicy::new(config.lock_timeout, Instant::now())),
@@ -242,39 +304,44 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
         ipc_token,
         vault: Arc::new(Mutex::new(VaultState::Locked)),
         lock_generation: AtomicU64::new(0),
-        next_session_id: AtomicU64::new(1),
         shutdown: Notify::new(),
     });
 
     // Explicit opt-in DPAPI auto-recovery on daemon startup (for "Never Lock across reboot").
-    if dpapi_auto_recover && shared.wrapped_key_path.exists() {
+    // Skipped if user explicitly manually locked the vault or has no configured account.
+    if dpapi_auto_recover && !manually_locked && !needs_onboarding && shared.wrapped_key_path.exists() {
+        let cfg_snap = shared.config_snapshot();
         if let Ok(blob) = std::fs::read(&shared.wrapped_key_path) {
-            match unprotect_session_bundle(&blob, &fallback_server_url) {
-                Ok((user_key, access_token, server_url)) => {
-                    let (folders, items, cached_keys) =
-                        std::fs::read_to_string(&shared.vault_cache_path)
-                            .ok()
-                            .and_then(|raw| serde_json::from_str::<SyncResponse>(&raw).ok())
-                            .map(|sync_data| extract_vault_data(sync_data, &user_key))
-                            .unwrap_or_default();
-                    let count = items.len();
-                    let key_count = cached_keys.len();
-                    let session_id = shared.next_session_id.fetch_add(1, Ordering::SeqCst);
-                    shared
-                        .vault
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .unlock(
-                            session_id,
-                            server_url,
-                            user_key,
-                            access_token,
-                            folders,
-                            items,
-                            cached_keys,
-                        );
-                    shared.touch_activity();
-                    info!(count, key_count, "auto-recovered unlocked vault on startup via DPAPI");
+            match unprotect_session_bundle(&blob) {
+                Ok((user_key, access_token, server_url, bundle_email)) => {
+                    if !dpapi_bundle_matches_account(&bundle_email, &server_url, &cfg_snap) {
+                        warn!("startup DPAPI bundle account/server mismatch; skipping auto-recovery");
+                    } else {
+                        let (folders, items, cached_keys) =
+                            std::fs::read_to_string(&shared.vault_cache_path)
+                                .ok()
+                                .and_then(|raw| serde_json::from_str::<SyncResponse>(&raw).ok())
+                                .map(|sync_data| extract_vault_data(sync_data, &user_key))
+                                .unwrap_or_default();
+                        let count = items.len();
+                        let key_count = cached_keys.len();
+                        let session_id = generate_session_id();
+                        shared
+                            .vault
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .unlock(
+                                session_id,
+                                server_url,
+                                user_key,
+                                access_token,
+                                folders,
+                                items,
+                                cached_keys,
+                            );
+                        shared.touch_activity();
+                        info!(count, key_count, "auto-recovered unlocked vault on startup via DPAPI");
+                    }
                 }
                 Err(err) => warn!(%err, "startup DPAPI auto-recovery failed"),
             }
@@ -312,7 +379,8 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
     spawn_tray(tray_tx);
 
-    // 3. Auto-lock timer task (checks every 5 seconds).
+    // 3. Auto-lock timer task (checks every 5 seconds; only fires while unlocked so idle ticks
+    // never bump `lock_generation` or abort in-flight logins/unlocks).
     {
         let s = shared.clone();
         tokio::spawn(async move {
@@ -320,8 +388,17 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 interval.tick().await;
                 let should_lock = {
-                    let policy = s.lock_policy.lock().unwrap_or_else(|e| e.into_inner());
-                    policy.should_lock(Instant::now())
+                    let is_unlocked = s
+                        .vault
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_unlocked();
+                    if !is_unlocked {
+                        false
+                    } else {
+                        let policy = s.lock_policy.lock().unwrap_or_else(|e| e.into_inner());
+                        policy.should_lock(Instant::now())
+                    }
                 };
                 if should_lock {
                     s.lock_vault("inactivity_timeout");
@@ -372,7 +449,11 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
             Some(cmd) = tray_rx.recv() => {
                 match cmd {
                     TrayCommand::OpenUi => spawn_ui_process(),
-                    TrayCommand::LockNow => shared.lock_vault("tray_lock"),
+                    TrayCommand::LockNow => {
+                        if let Err(err) = shared.lock_vault_manual("tray_lock") {
+                            warn!(%err, "failed to persist manual lock state from tray");
+                        }
+                    }
                     TrayCommand::SyncVault => {
                         let s = shared.clone();
                         tokio::spawn(async move {
@@ -439,7 +520,7 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 extract_vault_data(encrypted_vault.clone(), &outcome.user_key);
             let item_count = items.len();
             let key_count = keys.len();
-            let session_id = shared.next_session_id.fetch_add(1, Ordering::SeqCst);
+            let session_id = generate_session_id();
 
             // Commit atomically under vault & config locks, re-checking lock_generation & CURRENT recovery policy.
             {
@@ -451,38 +532,61 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     };
                 }
 
-                if let Ok(json) = serde_json::to_string(&encrypted_vault) {
-                    if let Some(parent) = shared.vault_cache_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                let cache_json = match serde_json::to_vec(&encrypted_vault) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        return RpcResponse::Error {
+                            message: format!("序列化本地加密缓存失败: {e}"),
+                        };
                     }
-                    let _ = std::fs::write(&shared.vault_cache_path, json);
+                };
+                if let Err(e) = write_file_atomic(&shared.vault_cache_path, &cache_json) {
+                    return RpcResponse::Error {
+                        message: format!("写入本地加密缓存失败: {e}"),
+                    };
                 }
 
                 if cfg.windows_hello_enabled || cfg.dpapi_auto_recover {
-                    if let Ok(blob) = protect_session_bundle(
+                    match protect_session_bundle(
                         &outcome.user_key,
                         &outcome.access_token,
                         &server_url,
+                        &email,
                     ) {
-                        if let Some(parent) = shared.wrapped_key_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                        Ok(blob) => {
+                            if let Err(e) = write_file_atomic(&shared.wrapped_key_path, &blob) {
+                                return RpcResponse::Error {
+                                    message: format!("保存 DPAPI 封装密钥失败: {e}"),
+                                };
+                            }
                         }
-                        let _ = std::fs::write(&shared.wrapped_key_path, blob);
+                        Err(e) => {
+                            return RpcResponse::Error {
+                                message: format!("DPAPI 封装会话密钥失败: {e}"),
+                            };
+                        }
                     }
                 }
 
+                let mut next_cfg = cfg.clone();
+                next_cfg.server_url = server_url.clone();
+                next_cfg.email = email;
+                next_cfg.manually_locked = false;
+                if let Err(e) = next_cfg.save(&shared.config_path) {
+                    return RpcResponse::Error {
+                        message: format!("保存配置文件失败: {e}"),
+                    };
+                }
+                *cfg = next_cfg;
                 vault.unlock(
                     session_id,
-                    server_url.clone(),
+                    server_url,
                     outcome.user_key,
                     outcome.access_token,
                     folders,
                     items,
                     keys,
                 );
-                cfg.server_url = server_url;
-                cfg.email = email;
-                let _ = cfg.save(&shared.config_path);
             }
             shared.touch_activity();
 
@@ -559,8 +663,8 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 Ok(b) => b,
                 Err(e) => return RpcResponse::Error { message: e.to_string() },
             };
-            let (user_key, access_token, bound_server_url) =
-                match unprotect_session_bundle(&blob, &cfg.server_url) {
+            let (user_key, access_token, bound_server_url, bundle_email) =
+                match unprotect_session_bundle(&blob) {
                     Ok(v) => v,
                     Err(message) => return RpcResponse::Error { message },
                 };
@@ -573,15 +677,26 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
             let item_count = items.len();
             let key_count = cached_keys.len();
 
-            let session_id = shared.next_session_id.fetch_add(1, Ordering::SeqCst);
+            let session_id = generate_session_id();
             {
                 let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                let cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
                 if shared.lock_generation.load(Ordering::SeqCst) != gen_before
                     || !cur_cfg.windows_hello_enabled
                 {
                     return RpcResponse::Error {
                         message: "验证期间发生锁定或 Windows Hello 已被禁用，已中止解锁".into(),
+                    };
+                }
+                if !dpapi_bundle_matches_account(&bundle_email, &bound_server_url, &cur_cfg) {
+                    return RpcResponse::Error {
+                        message: "DPAPI 封装密钥与当前配置的账号或服务器不匹配，请使用主密码重新登录".into(),
+                    };
+                }
+                cur_cfg.manually_locked = false;
+                if let Err(e) = cur_cfg.save(&shared.config_path) {
+                    return RpcResponse::Error {
+                        message: format!("保存解锁状态失败: {e}"),
                     };
                 }
                 vault.unlock(
@@ -601,12 +716,12 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
             }
         }
 
-        RpcRequest::Lock => {
-            shared.lock_vault("ipc_lock");
-            RpcResponse::Ok {
+        RpcRequest::Lock => match shared.lock_vault_manual("ipc_lock") {
+            Ok(()) => RpcResponse::Ok {
                 message: "已锁定并清零内存密钥".into(),
-            }
-        }
+            },
+            Err(message) => RpcResponse::Error { message },
+        },
 
         RpcRequest::Sync => {
             let gen_before = shared.lock_generation.load(Ordering::SeqCst);
@@ -643,25 +758,37 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                             message: "同步期间发生锁定事件，已丢弃结果".into(),
                         };
                     }
-                    let (folders, items, keys) =
-                        extract_vault_data(encrypted_vault.clone(), &user_key);
-                    let item_count = items.len();
-                    let key_count = keys.len();
-                    let committed = {
-                        let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                        if shared.lock_generation.load(Ordering::SeqCst) != gen_before {
-                            false
-                        } else {
-                            vault.replace_vault_for_session(session_id, folders, items, keys)
+                    let cache_json = match serde_json::to_vec(&encrypted_vault) {
+                        Ok(j) => j,
+                        Err(e) => {
+                            return RpcResponse::Error {
+                                message: format!("序列化同步缓存失败: {e}"),
+                            };
                         }
                     };
-                    if !committed {
-                        return RpcResponse::Error {
-                            message: "同步期间会话已变更或锁定，已丢弃结果".into(),
-                        };
-                    }
-                    if let Ok(json) = serde_json::to_string(&encrypted_vault) {
-                        let _ = std::fs::write(&shared.vault_cache_path, json);
+                    let (folders, items, keys) =
+                        extract_vault_data(encrypted_vault, &user_key);
+                    let item_count = items.len();
+                    let key_count = keys.len();
+                    {
+                        let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                        if shared.lock_generation.load(Ordering::SeqCst) != gen_before
+                            || vault.session_id() != Some(session_id)
+                        {
+                            return RpcResponse::Error {
+                                message: "同步期间会话已变更或锁定，已丢弃结果".into(),
+                            };
+                        }
+                        if let Err(e) = write_file_atomic(&shared.vault_cache_path, &cache_json) {
+                            return RpcResponse::Error {
+                                message: format!("写入本地加密缓存失败，已中止同步提交: {e}"),
+                            };
+                        }
+                        if !vault.replace_vault_for_session(session_id, folders, items, keys) {
+                            return RpcResponse::Error {
+                                message: "同步期间会话已变更或锁定，已丢弃结果".into(),
+                            };
+                        }
                     }
                     shared.touch_activity();
                     RpcResponse::Ok {
@@ -679,9 +806,35 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
 
         RpcRequest::ListVault => {
             let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+            if !vault.is_unlocked() {
+                return RpcResponse::Error {
+                    message: "Vault 已锁定，请先解锁".into(),
+                };
+            }
             RpcResponse::Vault {
                 folders: vault.folders().to_vec(),
-                items: vault.items().to_vec(),
+                items: vault.items().iter().map(VaultItem::summary).collect(),
+            }
+        }
+
+        RpcRequest::GetVaultItem { id } => {
+            let found = {
+                let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                if !vault.is_unlocked() {
+                    return RpcResponse::Error {
+                        message: "Vault 已锁定，请先解锁".into(),
+                    };
+                }
+                vault.items().iter().find(|i| i.id == id).cloned()
+            };
+            match found {
+                Some(item) => {
+                    shared.touch_activity();
+                    RpcResponse::VaultItem(item)
+                }
+                None => RpcResponse::Error {
+                    message: "未找到指定的凭据条目".into(),
+                },
             }
         }
 
@@ -697,24 +850,42 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
         }
 
         RpcRequest::Logout => {
+            let mut errors: Vec<String> = Vec::new();
             {
                 let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
                 let mut cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
                 shared.lock_generation.fetch_add(1, Ordering::SeqCst);
                 vault.lock();
-                let _ = std::fs::remove_file(&shared.wrapped_key_path);
-                let _ = std::fs::remove_file(&shared.vault_cache_path);
+                if shared.wrapped_key_path.exists() {
+                    if let Err(e) = std::fs::remove_file(&shared.wrapped_key_path) {
+                        errors.push(format!("删除 DPAPI 密钥失败: {e}"));
+                    }
+                }
+                if shared.vault_cache_path.exists() {
+                    if let Err(e) = std::fs::remove_file(&shared.vault_cache_path) {
+                        errors.push(format!("删除本地缓存失败: {e}"));
+                    }
+                }
                 cfg.email.clear();
-                let _ = cfg.save(&shared.config_path);
+                cfg.manually_locked = true;
+                if let Err(e) = cfg.save(&shared.config_path) {
+                    errors.push(format!("保存配置失败: {e}"));
+                }
             }
-            RpcResponse::Ok {
-                message: "已退出登录并清除本地凭证".into(),
+            if errors.is_empty() {
+                RpcResponse::Ok {
+                    message: "已退出登录并清除本地凭证".into(),
+                }
+            } else {
+                RpcResponse::Error {
+                    message: format!("退出登录清理未完全成功: {}", errors.join("；")),
+                }
             }
         }
 
         RpcRequest::GetSettings => RpcResponse::Settings(shared.config_snapshot()),
 
-        RpcRequest::UpdateSettings { config } => {
+        RpcRequest::UpdateSettings { mut config } => {
             if let Ok(exe) = std::env::current_exe() {
                 if let Err(err) = set_launch_at_login(config.launch_at_login, &exe) {
                     return RpcResponse::Error {
@@ -741,8 +912,34 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                         vault.lock();
                         info!(reason = "account_or_server_changed", "vault locked and sensitive memory zeroized");
                     }
-                } else if recovery_policy_changed {
-                    shared.lock_generation.fetch_add(1, Ordering::SeqCst);
+                    // Persist fail-closed recovery barrier BEFORE destructive cleanup so even if
+                    // file deletion fails, a restart cannot auto-recover the previous account.
+                    cur_cfg.manually_locked = true;
+                    if let Err(err) = cur_cfg.save(&shared.config_path) {
+                        return RpcResponse::Error {
+                            message: format!("切换账号前保存安全锁定标记失败: {err}"),
+                        };
+                    }
+                    if shared.wrapped_key_path.exists() {
+                        if let Err(err) = std::fs::remove_file(&shared.wrapped_key_path) {
+                            return RpcResponse::Error {
+                                message: format!("切换账号时清除旧 DPAPI 密钥失败: {err}"),
+                            };
+                        }
+                    }
+                    if shared.vault_cache_path.exists() {
+                        if let Err(err) = std::fs::remove_file(&shared.vault_cache_path) {
+                            return RpcResponse::Error {
+                                message: format!("切换账号时清除旧本地缓存失败: {err}"),
+                            };
+                        }
+                    }
+                    config.manually_locked = true;
+                } else {
+                    config.manually_locked = cur_cfg.manually_locked;
+                    if recovery_policy_changed {
+                        shared.lock_generation.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
 
                 {
@@ -757,13 +954,17 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                         vault.access_token(),
                         vault.session_server_url(),
                     ) {
-                        if let Ok(blob) = protect_session_bundle(uk, tok, srv) {
-                            if let Some(parent) = shared.wrapped_key_path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
+                        match protect_session_bundle(uk, tok, srv, &config.email) {
+                            Ok(blob) => {
+                                if let Err(err) = write_file_atomic(&shared.wrapped_key_path, &blob) {
+                                    return RpcResponse::Error {
+                                        message: format!("保存 DPAPI 封装密钥失败: {err}"),
+                                    };
+                                }
                             }
-                            if let Err(err) = std::fs::write(&shared.wrapped_key_path, blob) {
+                            Err(err) => {
                                 return RpcResponse::Error {
-                                    message: format!("保存 DPAPI 封装密钥失败: {err}"),
+                                    message: format!("DPAPI 封装会话密钥失败: {err}"),
                                 };
                             }
                         }
@@ -997,29 +1198,57 @@ async fn handle_authenticated_stream<S>(mut stream: S, shared: Arc<DaemonShared>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let mut active_challenge: Option<(String, String)> = None;
     while let Ok(Some(env)) = read_ipc_async::<_, IpcRequestEnvelope>(&mut stream).await {
         match env {
             IpcRequestEnvelope::Challenge { client_nonce } => {
-                let server_proof = compute_server_proof(&shared.ipc_token, &client_nonce);
-                let resp = IpcResponseEnvelope::ChallengeResponse { server_proof };
+                if client_nonce.is_empty() || client_nonce.len() > 256 {
+                    warn!("rejected invalid IPC challenge nonce");
+                    break;
+                }
+                let mut srv_bytes = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut srv_bytes);
+                let server_nonce = hex::encode(srv_bytes);
+                let server_proof =
+                    compute_server_proof(&shared.ipc_token, &client_nonce, &server_nonce);
+                active_challenge = Some((client_nonce, server_nonce.clone()));
+                let resp = IpcResponseEnvelope::ChallengeResponse {
+                    server_nonce,
+                    server_proof,
+                };
                 if write_ipc_async(&mut stream, &resp).await.is_err() {
                     break;
                 }
             }
             IpcRequestEnvelope::Call {
-                auth_token,
-                request,
+                client_proof,
+                request_json,
             } => {
-                if !verify_ipc_token(&shared.ipc_token, &auth_token.0) {
+                let valid = active_challenge.take().is_some_and(|(cn, sn)| {
+                    verify_client_proof(&shared.ipc_token, &cn, &sn, &request_json.0, &client_proof)
+                });
+                if !valid {
                     warn!("rejected unauthenticated control IPC request");
                     let resp = IpcResponseEnvelope::Response {
                         response: RpcResponse::Error {
-                            message: "IPC 认证失败".into(),
+                            message: "IPC 双向认证失败".into(),
                         },
                     };
                     let _ = write_ipc_async(&mut stream, &resp).await;
                     break;
                 }
+                let request: RpcRequest = match serde_json::from_str(&request_json.0) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let resp = IpcResponseEnvelope::Response {
+                            response: RpcResponse::Error {
+                                message: format!("IPC 请求解析失败: {e}"),
+                            },
+                        };
+                        let _ = write_ipc_async(&mut stream, &resp).await;
+                        break;
+                    }
+                };
                 let response = handle_rpc(shared.clone(), request).await;
                 if write_ipc_async(&mut stream, &IpcResponseEnvelope::Response { response })
                     .await

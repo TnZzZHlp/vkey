@@ -47,7 +47,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
             Some(&icons::ARROW_BACK),
             p,
             |st: &mut UiState| {
-                st.screen = if st.status.as_ref().is_some_and(|d| d.unlocked) {
+                st.screen = if st.verify_active_session() {
                     Screen::Vault
                 } else {
                     Screen::Unlock
@@ -108,6 +108,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                         .child(text(email).font(BODY_SM).color(p.on_surface_variant)),
                 ),
             secondary_btn("set-switch-account", "切换账号", None, p, |st: &mut UiState| {
+                st.do_lock();
                 st.editing_account = true;
                 st.screen = Screen::Unlock;
             }),

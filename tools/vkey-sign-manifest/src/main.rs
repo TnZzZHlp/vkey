@@ -30,12 +30,25 @@ fn main() {
     let output_path = PathBuf::from(&args[4]);
     let notes = args.get(5).cloned();
 
-    let key_hex = std::env::var("VKEY_UPDATE_SIGNING_KEY_HEX")
-        .expect("VKEY_UPDATE_SIGNING_KEY_HEX env var must be set");
-    let key_bytes: [u8; 32] = hex::decode(key_hex.trim())
-        .expect("signing key must be valid hex")
-        .try_into()
-        .expect("signing key must be 32 bytes (64 hex chars)");
+    let key_hex = zeroize::Zeroizing::new(
+        std::env::var("VKEY_UPDATE_SIGNING_KEY_HEX").unwrap_or_else(|_| {
+            eprintln!("error: VKEY_UPDATE_SIGNING_KEY_HEX env var must be set");
+            std::process::exit(1);
+        }),
+    );
+    let key_vec = zeroize::Zeroizing::new(hex::decode(key_hex.trim()).unwrap_or_else(|_| {
+        eprintln!("error: VKEY_UPDATE_SIGNING_KEY_HEX is not valid hex");
+        std::process::exit(1);
+    }));
+    if key_vec.len() != 32 {
+        eprintln!(
+            "error: signing key must be exactly 32 bytes (64 hex chars), got {} bytes",
+            key_vec.len()
+        );
+        std::process::exit(1);
+    }
+    let mut key_bytes = zeroize::Zeroizing::new([0u8; 32]);
+    key_bytes.copy_from_slice(&key_vec);
     let signing_key = SigningKey::from_bytes(&key_bytes);
 
     let archive_bytes = std::fs::read(&archive_path).expect("failed to read archive file");
