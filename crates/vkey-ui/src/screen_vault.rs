@@ -16,6 +16,16 @@ use rune::{El, Icon, Tx, col, el, row, text, text_input};
 use vkey_core::{VaultItem, VaultItemKind, compute_totp_now};
 use vkey_ipc::AgentPipeStatus;
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 fn copy_button(
     key: String,
     label: &'static str,
@@ -100,27 +110,27 @@ fn detail_row(
     action: Option<El>,
     p: &Palette,
 ) -> El {
-    let left = col()
+    let mut top = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(GUTTER_SM)
+        .child(text(label).font(LABEL_SM).color(p.on_surface_variant));
+    if let Some(btn) = action {
+        top = top.child(btn);
+    }
+    col()
+        .w_full()
+        .padding(GUTTER_MD)
         .gap(GUTTER_XS)
-        .grow(1.0)
-        .child(text(label).font(LABEL_SM).color(p.on_surface_variant))
+        .child(top)
         .child(
             text(value)
+                .wrap()
                 .w_full()
                 .font(if mono { MONO_MD } else { BODY_MD })
                 .color(p.on_surface),
-        );
-    let mut r = row()
-        .w_full()
-        .padding(GUTTER_MD)
-        .justify_between()
-        .center_y()
-        .gap(GUTTER_MD)
-        .child(left);
-    if let Some(btn) = action {
-        r = r.child(btn);
-    }
-    r
+        )
 }
 
 fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
@@ -372,7 +382,7 @@ fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
             if let Some(fp) = &item.ssh_fingerprint {
                 ssh_card = ssh_card.child(divider_h(p)).child(detail_row(
                     "SHA-256 指纹",
-                    fp.clone(),
+                    truncate_chars(fp, 44),
                     true,
                     Some(copy_button(
                         format!("copy-fp-{}", item.id),
@@ -388,7 +398,7 @@ fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
             if let Some(pubk) = &item.ssh_public_key {
                 ssh_card = ssh_card.child(divider_h(p)).child(detail_row(
                     "OpenSSH 公钥",
-                    pubk.clone(),
+                    truncate_chars(pubk, 44),
                     true,
                     Some(copy_button(
                         format!("copy-pub-{}", item.id),
@@ -427,7 +437,8 @@ fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
                     .child(status_dot(if pipe_ok { p.secondary } else { p.error }))
                     .child(
                         text(format!("SSH Agent 管道：{pipe_text}"))
-                            .w_full()
+                            .wrap()
+                            .grow(1.0)
                             .font(MONO_SM)
                             .color(if pipe_ok {
                                 p.on_surface
@@ -827,9 +838,14 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
                         .child(
                             col()
                                 .gap(2.0)
-                                .child(text(item.name.clone()).font(LABEL_LG).color(p.on_surface))
+                                .grow(1.0)
                                 .child(
-                                    text(item.subtitle.clone())
+                                    text(truncate_chars(&item.name, 22))
+                                        .font(LABEL_LG)
+                                        .color(p.on_surface),
+                                )
+                                .child(
+                                    text(truncate_chars(&item.subtitle, 24))
                                         .font(BODY_SM)
                                         .color(p.on_surface_variant),
                                 ),

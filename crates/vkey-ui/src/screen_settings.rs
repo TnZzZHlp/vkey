@@ -409,7 +409,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 .py(GUTTER_SM)
                 .radius(R_DEFAULT)
                 .fill(bg)
-                .child(text(msg.clone()).w_full().font(LABEL_SM).color(fg)),
+                .child(text(msg.clone()).wrap().w_full().font(LABEL_SM).color(fg)),
         );
     }
 

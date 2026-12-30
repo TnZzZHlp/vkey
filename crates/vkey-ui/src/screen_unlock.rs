@@ -323,9 +323,10 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
         );
     }
 
+    let submit_label = s.busy_label.unwrap_or("解锁保险库");
     form = form.child(primary_btn(
         "unlock-submit-btn",
-        "解锁保险库",
+        submit_label,
         Some(&icons::LOCK_OPEN),
         true,
         p,
@@ -348,7 +349,7 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
                 .radius(R_DEFAULT)
                 .fill(bg)
                 .child(ic(&icons::CHECK_CIRCLE, 16.0, fg))
-                .child(text(msg.clone()).w_full().font(LABEL_SM).color(fg)),
+                .child(text(msg.clone()).wrap().grow(1.0).font(LABEL_SM).color(fg)),
         );
     }
 
@@ -395,6 +396,7 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
         .child(row().w_full().gap(GUTTER_SM).child(hello_btn).child(hw_btn))
         .child(
             text("安全提示：DPAPI 仅对同机同账户可解，管理员强制重置账户密码可能导致密文不可恢复，请妥善保管主密码。")
+                .wrap()
                 .w_full()
                 .font(BODY_SM)
                 .color(p.on_surface_variant),

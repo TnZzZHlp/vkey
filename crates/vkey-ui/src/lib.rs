@@ -10,11 +10,26 @@ mod screen_vault;
 mod theme;
 
 use rune::{AppSpec, Cx, El, TextEdit, Tx, Waker};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use theme::Palette;
 use vkey_core::{VaultFolder, VaultItem, VaultItemKind, VaultItemSummary, VkeyConfig};
 use vkey_ipc::{DaemonStatus, RpcRequest, RpcResponse, SecretString, control_pipe_name, send_ctl_request};
 use vkey_win::pipe::current_user_sid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsyncRpcKind {
+    Login,
+    HelloUnlock,
+    Sync,
+    CheckUpdate,
+    ApplyUpdate,
+}
+
+struct AsyncRpcEvent {
+    kind: AsyncRpcKind,
+    result: Result<RpcResponse, String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -67,11 +82,17 @@ pub struct UiState {
     pub(crate) editing_account: bool,
     /// `(is_error, message)`
     pub(crate) banner: Option<(bool, String)>,
+    /// Non-empty while a background RPC (Argon2id login, Windows Hello, Sync, Update) is in flight.
+    pub(crate) busy_label: Option<&'static str>,
+    rpc_tx: Sender<AsyncRpcEvent>,
+    rpc_rx: Receiver<AsyncRpcEvent>,
+    waker: Option<Waker>,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         let ctl_pipe = current_user_sid().ok().map(|sid| control_pipe_name(&sid));
+        let (rpc_tx, rpc_rx) = mpsc::channel();
         let mut s = Self {
             ctl_pipe,
             screen: Screen::Unlock,
@@ -97,6 +118,10 @@ impl Default for UiState {
             custom_server_open: false,
             editing_account: false,
             banner: None,
+            busy_label: None,
+            rpc_tx,
+            rpc_rx,
+            waker: None,
         };
         s.refresh_from_daemon();
         s
@@ -311,7 +336,103 @@ impl UiState {
         self.selected_detail.as_ref()
     }
 
+    fn spawn_async_rpc(&mut self, busy_label: &'static str, kind: AsyncRpcKind, req: RpcRequest) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        let Some(pipe) = self.ctl_pipe.clone() else {
+            self.banner = Some((true, "无法获取当前用户 SID，已拒绝不安全的控制管道连接".into()));
+            return;
+        };
+        self.busy_label = Some(busy_label);
+        self.banner = None;
+        let tx = self.rpc_tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = std::fs::read_to_string(VkeyConfig::ipc_token_path())
+                .map_err(|e| format!("无法读取后台 IPC 认证令牌（请确认 vkey-daemon 正在运行）: {e}"))
+                .and_then(|token| {
+                    send_ctl_request(&pipe, token.trim(), req)
+                        .map_err(|e| format!("无法连接 vkey-daemon: {e}"))
+                });
+            let _ = tx.send(AsyncRpcEvent { kind, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn handle_async_rpc_event(&mut self, ev: AsyncRpcEvent) {
+        self.busy_label = None;
+        match ev.kind {
+            AsyncRpcKind::Login => match ev.result {
+                Ok(RpcResponse::Ok { message }) => {
+                    self.need_totp = false;
+                    self.editing_account = false;
+                    self.banner = Some((false, message));
+                    self.screen = Screen::Vault;
+                    self.refresh_from_daemon();
+                }
+                Ok(RpcResponse::TwoFactorRequired { .. }) => {
+                    self.need_totp = true;
+                    self.banner = Some((false, "需要两步验证，请输入 6 位 TOTP 验证码".into()));
+                }
+                Ok(RpcResponse::Error { message }) | Err(message) => {
+                    self.banner = Some((true, message));
+                }
+                _ => {}
+            },
+            AsyncRpcKind::HelloUnlock => match ev.result {
+                Ok(RpcResponse::Ok { message }) => {
+                    self.banner = Some((false, message));
+                    self.screen = Screen::Vault;
+                    self.refresh_from_daemon();
+                }
+                Ok(RpcResponse::Error { message }) | Err(message) => {
+                    self.banner = Some((true, message));
+                }
+                _ => {}
+            },
+            AsyncRpcKind::Sync => match ev.result {
+                Ok(RpcResponse::Ok { message }) => {
+                    self.banner = Some((false, message));
+                    self.refresh_from_daemon();
+                }
+                Ok(RpcResponse::Error { message }) | Err(message) => {
+                    self.banner = Some((true, message));
+                }
+                _ => {}
+            },
+            AsyncRpcKind::CheckUpdate => match ev.result {
+                Ok(RpcResponse::Update(u)) => {
+                    self.banner = Some((
+                        false,
+                        match u.available_version {
+                            Some(v) => format!("发现新版本 v{v}（当前 v{}）", u.current_version),
+                            None => format!("已是最新版本 v{}", u.current_version),
+                        },
+                    ));
+                    self.refresh_from_daemon();
+                }
+                Ok(RpcResponse::Error { message }) | Err(message) => {
+                    self.banner = Some((true, message));
+                }
+                _ => {}
+            },
+            AsyncRpcKind::ApplyUpdate => match ev.result {
+                Ok(RpcResponse::Ok { message }) => self.banner = Some((false, message)),
+                Ok(RpcResponse::Error { message }) | Err(message) => {
+                    self.banner = Some((true, message));
+                }
+                _ => {}
+            },
+        }
+    }
+
     pub(crate) fn do_login(&mut self) {
+        if self.busy_label.is_some() {
+            return;
+        }
         let pw = std::mem::take(&mut self.password_input.text);
         self.password_input = single_line_edit("", true);
         self.show_password = false;
@@ -324,39 +445,20 @@ impl UiState {
             master_password: SecretString(pw),
             totp_code: (!totp_trimmed.is_empty()).then(|| SecretString(totp_trimmed)),
         };
-        match self.rpc(req) {
-            Ok(RpcResponse::Ok { message }) => {
-                self.need_totp = false;
-                self.editing_account = false;
-                self.banner = Some((false, message));
-                self.screen = Screen::Vault;
-                self.refresh_from_daemon();
-            }
-            Ok(RpcResponse::TwoFactorRequired { .. }) => {
-                self.need_totp = true;
-                self.banner = Some((false, "需要两步验证，请输入 6 位 TOTP 验证码".into()));
-            }
-            Ok(RpcResponse::Error { message }) | Err(message) => {
-                self.banner = Some((true, message));
-            }
-            _ => {}
-        }
+        self.spawn_async_rpc("正在派生密钥并登录同步…", AsyncRpcKind::Login, req);
     }
 
     pub(crate) fn do_hello_unlock(&mut self) {
+        if self.busy_label.is_some() {
+            return;
+        }
         let fg = vkey_win::hello::foreground_hwnd();
         let hwnd = (fg != 0).then_some(fg);
-        match self.rpc(RpcRequest::UnlockWithHello { hwnd }) {
-            Ok(RpcResponse::Ok { message }) => {
-                self.banner = Some((false, message));
-                self.screen = Screen::Vault;
-                self.refresh_from_daemon();
-            }
-            Ok(RpcResponse::Error { message }) | Err(message) => {
-                self.banner = Some((true, message));
-            }
-            _ => {}
-        }
+        self.spawn_async_rpc(
+            "正在等待 Windows Hello 验证…",
+            AsyncRpcKind::HelloUnlock,
+            RpcRequest::UnlockWithHello { hwnd },
+        );
     }
 
     pub(crate) fn do_lock(&mut self) {
@@ -377,14 +479,7 @@ impl UiState {
     }
 
     pub(crate) fn do_sync(&mut self) {
-        match self.rpc(RpcRequest::Sync) {
-            Ok(RpcResponse::Ok { message }) => {
-                self.banner = Some((false, message));
-                self.refresh_from_daemon();
-            }
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
-            _ => {}
-        }
+        self.spawn_async_rpc("正在同步密码库…", AsyncRpcKind::Sync, RpcRequest::Sync);
     }
 
     pub(crate) fn save_settings(&mut self) {
@@ -428,28 +523,19 @@ impl UiState {
     }
 
     pub(crate) fn do_check_update(&mut self) {
-        match self.rpc(RpcRequest::CheckUpdate) {
-            Ok(RpcResponse::Update(u)) => {
-                self.banner = Some((
-                    false,
-                    match u.available_version {
-                        Some(v) => format!("发现新版本 v{v}（当前 v{}）", u.current_version),
-                        None => format!("已是最新版本 v{}", u.current_version),
-                    },
-                ));
-                self.refresh_from_daemon();
-            }
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
-            _ => {}
-        }
+        self.spawn_async_rpc(
+            "正在检查更新…",
+            AsyncRpcKind::CheckUpdate,
+            RpcRequest::CheckUpdate,
+        );
     }
 
     pub(crate) fn do_apply_update(&mut self) {
-        match self.rpc(RpcRequest::ApplyUpdate) {
-            Ok(RpcResponse::Ok { message }) => self.banner = Some((false, message)),
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
-            _ => {}
-        }
+        self.spawn_async_rpc(
+            "正在下载并验签更新…",
+            AsyncRpcKind::ApplyUpdate,
+            RpcRequest::ApplyUpdate,
+        );
     }
 }
 
@@ -462,7 +548,8 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     }
 }
 
-fn setup_session_watchdog(_s: &mut UiState, waker: Waker) {
+fn setup_session_watchdog(s: &mut UiState, waker: Waker) {
+    s.waker = Some(waker.clone());
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_secs(2));
@@ -472,14 +559,19 @@ fn setup_session_watchdog(_s: &mut UiState, waker: Waker) {
 }
 
 fn poll_session_watchdog(s: &mut UiState, _now: f64, _tx: &mut Tx) -> bool {
+    let mut dirty = false;
+    while let Ok(ev) = s.rpc_rx.try_recv() {
+        s.handle_async_rpc_event(ev);
+        dirty = true;
+    }
     let has_live_session =
         s.active_session_id.is_some() || s.selected_detail.is_some() || !s.items.is_empty();
     if has_live_session && s.last_session_check.elapsed() >= Duration::from_secs(2) {
         if !s.verify_active_session() {
-            return true;
+            dirty = true;
         }
     }
-    false
+    dirty
 }
 
 /// Launches the on-demand Rune GPU window; returns (and terminates `vkey-ui`) when the window closes.
@@ -555,6 +647,7 @@ mod tests {
             ssh_public_key: None,
         };
         let summaries = vec![item_ssh.summary(), item_login.summary()];
+        let (rpc_tx, rpc_rx) = mpsc::channel();
         UiState {
             ctl_pipe: Some("/tmp/nonexistent-vkey-test.sock".into()),
             screen,
@@ -580,6 +673,10 @@ mod tests {
             custom_server_open: false,
             editing_account: false,
             banner: None,
+            busy_label: None,
+            rpc_tx,
+            rpc_rx,
+            waker: None,
         }
     }
 
