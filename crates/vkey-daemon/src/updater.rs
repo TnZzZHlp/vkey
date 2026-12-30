@@ -16,7 +16,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Pinned update manifest URL (not mutable via ordinary UI settings RPC).
 pub const PINNED_UPDATE_MANIFEST_URL: &str =
-    "https://github.com/vkey-rs/vkey/releases/latest/download/update.json";
+    "https://github.com/TnZzZHlp/vkey/releases/latest/download/update.json";
 
 /// Expected product identity & channel enforced on every signed manifest.
 pub const EXPECTED_APP: &str = "vkey";
@@ -29,12 +29,15 @@ pub const TARGET_KEY_WIN_X64: &str = "windows-x86_64";
 /// Hard upper bound for downloaded `.tar.zst` archive (64 MiB).
 pub const MAX_UPDATE_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Default compile-time pinned publisher Ed25519 verifying key for `TnZzZHlp/vkey`.
+pub const DEFAULT_PUBLISHER_PUBKEY_HEX: &str =
+    "e9defc6936545987f601771499d9edd5a96ec2a4a638de0a6cc5818dc44529b3";
+
 /// Compile-time pinned publisher Ed25519 verifying key(s).
-/// Override at build time via `VKEY_UPDATE_PUBKEY_HEX` for official release builds;
+/// Override at build time via `VKEY_UPDATE_PUBKEY_HEX` for custom release builds;
 /// never mutable through runtime user settings RPC.
 pub fn trusted_publisher_keys() -> Result<Vec<[u8; 32]>, UpdaterError> {
-    let hex_key = option_env!("VKEY_UPDATE_PUBKEY_HEX")
-        .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
+    let hex_key = option_env!("VKEY_UPDATE_PUBKEY_HEX").unwrap_or(DEFAULT_PUBLISHER_PUBKEY_HEX);
     let key = parse_public_key_hex(hex_key)?;
     if key == [0u8; 32] {
         return Err(UpdaterError::NoTrustedPublisherKey);

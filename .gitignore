@@ -1,4 +1,6 @@
 /target
 *.old
 *.dpapi
+*.key
+.vkey-update-signing.key
 .DS_Store

@@ -3687,6 +3687,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vkey-sign-manifest"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "hex",
+ "rune-update",
+ "serde_json",
+ "sha2",
+ "vkey-daemon",
+]
+
+[[package]]
 name = "vkey-ui"
 version = "0.1.0"
 dependencies = [

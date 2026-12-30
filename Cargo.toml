@@ -9,6 +9,7 @@ members = [
     "crates/vkey-win",
     "crates/vkey-daemon",
     "crates/vkey-ui",
+    "tools/vkey-sign-manifest",
 ]
 
 [workspace.package]
