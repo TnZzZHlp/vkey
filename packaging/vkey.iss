@@ -1,6 +1,14 @@
 ; Inno Setup user-level installer for vkey (%LOCALAPPDATA%, no UAC required)
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
+#ifndef SourceExe
+  #define SourceExe "..\dist\vkey.exe"
+#endif
+#ifndef OutputDir
+  #define OutputDir "..\dist"
+#endif
 #define MyAppName "vkey"
-#define MyAppVersion "0.1.0"
 #define MyAppExeName "vkey.exe"
 
 [Setup]
@@ -10,6 +18,7 @@ AppVersion={#MyAppVersion}
 DefaultDirName={localappdata}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
+OutputDir={#OutputDir}
 OutputBaseFilename=vkey-{#MyAppVersion}-windows-x86_64-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -17,7 +26,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Files]
-Source: "..\target\x86_64-pc-windows-msvc\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
