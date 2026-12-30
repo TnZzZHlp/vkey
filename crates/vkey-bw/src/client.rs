@@ -135,18 +135,27 @@ impl TokenErrorResponse {
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub folders: Vec<RawFolder>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ciphers: Vec<RawCipher>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawFolder {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
     pub name: Option<String>,
 }
@@ -154,12 +163,13 @@ pub struct RawFolder {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawCipher {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
     #[serde(rename = "type")]
     pub cipher_type: u8,
     pub organization_id: Option<String>,
     pub folder_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub favorite: bool,
     pub revision_date: Option<String>,
     /// Optional per-item encrypted symmetric key (Bitwarden individual cipher key).
@@ -179,7 +189,7 @@ pub struct RawLogin {
     pub username: Option<String>,
     pub password: Option<String>,
     pub totp: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub uris: Vec<RawLoginUri>,
 }
 
@@ -279,7 +289,11 @@ impl BitwardenClient {
                 message,
             });
         }
-        Ok(resp.json::<KdfConfig>().await?)
+        let body = resp.text().await?;
+        serde_json::from_str::<KdfConfig>(&body).map_err(|e| BitwardenError::Server {
+            status: status.as_u16(),
+            message: format!("解析 prelogin 响应失败: {e}"),
+        })
     }
 
     /// Performs prelogin KDF derivation (offloaded to `spawn_blocking` to avoid stalling
@@ -407,7 +421,12 @@ impl BitwardenClient {
             });
         }
 
-        let mut sync_data: SyncResponse = resp.json().await?;
+        let body = resp.text().await?;
+        let mut sync_data: SyncResponse =
+            serde_json::from_str(&body).map_err(|e| BitwardenError::Server {
+                status: status.as_u16(),
+                message: format!("解析 /api/sync 响应失败: {e}"),
+            })?;
         sync_data
             .ciphers
             .retain(|c| c.deleted_date.is_none() && c.organization_id.is_none());
