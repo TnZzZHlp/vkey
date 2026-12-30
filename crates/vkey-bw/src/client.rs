@@ -8,7 +8,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
-use vkey_core::{SshKeyEntry, UserSymmetricKey};
+use vkey_core::{SshKeyEntry, UserSymmetricKey, VaultFolder, VaultItem, VaultItemKind};
 use zeroize::Zeroizing;
 
 /// Bitwarden cipher item type for SSH Keys (`type == 5`).
@@ -112,7 +112,16 @@ impl TokenErrorResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SyncResponse {
     #[serde(default)]
+    pub folders: Vec<RawFolder>,
+    #[serde(default)]
     pub ciphers: Vec<RawCipher>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawFolder {
+    pub id: String,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,11 +131,56 @@ pub struct RawCipher {
     #[serde(rename = "type")]
     pub cipher_type: u8,
     pub organization_id: Option<String>,
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    pub revision_date: Option<String>,
     /// Optional per-item encrypted symmetric key (Bitwarden individual cipher key).
     pub key: Option<String>,
     pub name: Option<String>,
+    pub notes: Option<String>,
     pub deleted_date: Option<String>,
+    pub login: Option<RawLogin>,
+    pub card: Option<RawCard>,
+    pub identity: Option<RawIdentity>,
     pub ssh_key: Option<RawSshKey>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawLogin {
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub totp: Option<String>,
+    #[serde(default)]
+    pub uris: Vec<RawLoginUri>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawLoginUri {
+    pub uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawCard {
+    pub cardholder_name: Option<String>,
+    pub brand: Option<String>,
+    pub number: Option<String>,
+    pub exp_month: Option<String>,
+    pub exp_year: Option<String>,
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawIdentity {
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub company: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,8 +341,9 @@ impl BitwardenClient {
         })
     }
 
-    /// Calls `GET /api/sync` and returns ONLY the encrypted `type == 5` non-deleted SSH Key ciphers.
-    pub async fn fetch_encrypted_ssh_ciphers(
+    /// Calls `GET /api/sync` and returns non-deleted personal ciphers (all 5 types) and folders
+    /// still in encrypted form for safe local ciphertext caching.
+    pub async fn fetch_encrypted_vault(
         &self,
         access_token: &str,
     ) -> Result<SyncResponse, BitwardenError> {
@@ -312,7 +367,19 @@ impl BitwardenClient {
         let mut sync_data: SyncResponse = resp.json().await?;
         sync_data
             .ciphers
-            .retain(|c| c.cipher_type == CIPHER_TYPE_SSH_KEY && c.deleted_date.is_none());
+            .retain(|c| c.deleted_date.is_none() && c.organization_id.is_none());
+        Ok(sync_data)
+    }
+
+    /// Calls `GET /api/sync` and returns ONLY the encrypted `type == 5` non-deleted SSH Key ciphers.
+    pub async fn fetch_encrypted_ssh_ciphers(
+        &self,
+        access_token: &str,
+    ) -> Result<SyncResponse, BitwardenError> {
+        let mut sync_data = self.fetch_encrypted_vault(access_token).await?;
+        sync_data
+            .ciphers
+            .retain(|c| c.cipher_type == CIPHER_TYPE_SSH_KEY);
         Ok(sync_data)
     }
 
@@ -327,29 +394,38 @@ impl BitwardenClient {
     }
 }
 
-/// Pure function that filters `type == 5` non-deleted ciphers and decrypts SSH key entries.
-/// All non-SSH ciphers (logins, notes, cards, identities) are immediately discarded.
-pub fn extract_ssh_keys(sync_data: SyncResponse, user_key: &UserSymmetricKey) -> Vec<SshKeyEntry> {
-    let mut keys = Vec::new();
+fn dec_opt(enc: Option<&str>, key: &UserSymmetricKey) -> Option<String> {
+    enc.and_then(|s| decrypt_string(s, key).ok())
+        .map(|z| z.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Decrypts folders, all 5 Bitwarden cipher types (`Login`, `SecureNote`, `Card`, `Identity`, `SshKey`),
+/// and builds `SshKeyEntry` instances for `type == 5` ciphers to serve via the SSH Agent.
+pub fn extract_vault_data(
+    sync_data: SyncResponse,
+    user_key: &UserSymmetricKey,
+) -> (Vec<VaultFolder>, Vec<VaultItem>, Vec<SshKeyEntry>) {
+    let folders: Vec<VaultFolder> = sync_data
+        .folders
+        .into_iter()
+        .filter_map(|f| {
+            let name = dec_opt(f.name.as_deref(), user_key)?;
+            Some(VaultFolder { id: f.id, name })
+        })
+        .collect();
+
+    let mut items = Vec::new();
+    let mut ssh_keys = Vec::new();
+
     for cipher in sync_data.ciphers {
-        if cipher.cipher_type != CIPHER_TYPE_SSH_KEY || cipher.deleted_date.is_some() {
+        if cipher.deleted_date.is_some() || cipher.organization_id.is_some() {
             continue;
         }
-        if cipher.organization_id.is_some() {
-            warn!(
-                cipher_id = %cipher.id,
-                "skipping organization-owned SSH key cipher (v1 supports personal vault ciphers only)"
-            );
-            continue;
-        }
-        let Some(ssh_key) = cipher.ssh_key else {
-            continue;
-        };
-        let Some(enc_priv) = ssh_key.private_key else {
+        let Some(kind) = VaultItemKind::from_cipher_type(cipher.cipher_type) else {
             continue;
         };
 
-        // Support Bitwarden per-item encryption keys (`cipher.key`) when present.
         let item_key_owned = match cipher.key.as_deref() {
             Some(enc_item_key) if !enc_item_key.trim().is_empty() => {
                 match decrypt_enc_string(enc_item_key, user_key)
@@ -365,43 +441,122 @@ pub fn extract_ssh_keys(sync_data: SyncResponse, user_key: &UserSymmetricKey) ->
             }
             _ => None,
         };
-        let effective_key = item_key_owned.as_ref().unwrap_or(user_key);
+        let eff_key = item_key_owned.as_ref().unwrap_or(user_key);
 
-        let private_pem = match decrypt_string(&enc_priv, effective_key) {
-            Ok(pem) => pem,
-            Err(err) => {
-                warn!(cipher_id = %cipher.id, %err, "failed to decrypt SSH private key");
-                continue;
-            }
+        let name = dec_opt(cipher.name.as_deref(), eff_key).unwrap_or_else(|| cipher.id.clone());
+        let notes = dec_opt(cipher.notes.as_deref(), eff_key);
+
+        let mut item = VaultItem {
+            id: cipher.id.clone(),
+            kind,
+            name: name.clone(),
+            folder_id: cipher.folder_id.clone(),
+            favorite: cipher.favorite,
+            revision_date: cipher.revision_date.clone(),
+            notes,
+            username: None,
+            password: None,
+            totp_secret: None,
+            uris: Vec::new(),
+            cardholder_name: None,
+            card_brand: None,
+            card_number: None,
+            card_exp_month: None,
+            card_exp_year: None,
+            card_code: None,
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: None,
+            ssh_fingerprint: None,
+            ssh_public_key: None,
         };
 
-        let name = cipher
-            .name
-            .as_deref()
-            .and_then(|n| decrypt_string(n, effective_key).ok())
-            .map(|z| z.to_string())
-            .unwrap_or_else(|| cipher.id.clone());
-
-        let pub_key = ssh_key
-            .public_key
-            .as_deref()
-            .and_then(|p| decrypt_string(p, effective_key).ok())
-            .map(|z| z.to_string());
-
-        let fingerprint = ssh_key
-            .key_fingerprint
-            .as_deref()
-            .and_then(|f| decrypt_string(f, effective_key).ok())
-            .map(|z| z.to_string());
-
-        match SshKeyEntry::from_pem(cipher.id.clone(), name, private_pem, pub_key, fingerprint) {
-            Ok(entry) => keys.push(entry),
-            Err(err) => {
-                warn!(cipher_id = %cipher.id, %err, "failed to parse decrypted OpenSSH private key");
+        match kind {
+            VaultItemKind::Login => {
+                if let Some(login) = cipher.login {
+                    item.username = dec_opt(login.username.as_deref(), eff_key);
+                    item.password = dec_opt(login.password.as_deref(), eff_key);
+                    item.totp_secret = dec_opt(login.totp.as_deref(), eff_key);
+                    item.uris = login
+                        .uris
+                        .into_iter()
+                        .filter_map(|u| dec_opt(u.uri.as_deref(), eff_key))
+                        .collect();
+                }
+                items.push(item);
+            }
+            VaultItemKind::SecureNote => {
+                items.push(item);
+            }
+            VaultItemKind::Card => {
+                if let Some(card) = cipher.card {
+                    item.cardholder_name = dec_opt(card.cardholder_name.as_deref(), eff_key);
+                    item.card_brand = dec_opt(card.brand.as_deref(), eff_key);
+                    item.card_number = dec_opt(card.number.as_deref(), eff_key);
+                    item.card_exp_month = dec_opt(card.exp_month.as_deref(), eff_key);
+                    item.card_exp_year = dec_opt(card.exp_year.as_deref(), eff_key);
+                    item.card_code = dec_opt(card.code.as_deref(), eff_key);
+                }
+                items.push(item);
+            }
+            VaultItemKind::Identity => {
+                if let Some(ident) = cipher.identity {
+                    let first = dec_opt(ident.first_name.as_deref(), eff_key).unwrap_or_default();
+                    let last = dec_opt(ident.last_name.as_deref(), eff_key).unwrap_or_default();
+                    let full = format!("{first} {last}").trim().to_string();
+                    item.identity_full_name = (!full.is_empty()).then_some(full);
+                    item.identity_email = dec_opt(ident.email.as_deref(), eff_key);
+                    item.identity_phone = dec_opt(ident.phone.as_deref(), eff_key);
+                    item.identity_company = dec_opt(ident.company.as_deref(), eff_key);
+                }
+                items.push(item);
+            }
+            VaultItemKind::SshKey => {
+                let Some(ssh_key) = cipher.ssh_key else {
+                    continue;
+                };
+                let Some(enc_priv) = ssh_key.private_key else {
+                    continue;
+                };
+                let private_pem = match decrypt_string(&enc_priv, eff_key) {
+                    Ok(pem) => pem,
+                    Err(err) => {
+                        warn!(cipher_id = %cipher.id, %err, "failed to decrypt SSH private key");
+                        continue;
+                    }
+                };
+                let pub_key = dec_opt(ssh_key.public_key.as_deref(), eff_key);
+                let fingerprint = dec_opt(ssh_key.key_fingerprint.as_deref(), eff_key);
+                match SshKeyEntry::from_pem(
+                    cipher.id.clone(),
+                    name,
+                    private_pem,
+                    pub_key,
+                    fingerprint,
+                ) {
+                    Ok(entry) => {
+                        item.ssh_algorithm = Some(entry.algorithm.clone());
+                        item.ssh_fingerprint = Some(entry.fingerprint.clone());
+                        item.ssh_public_key = Some(entry.public_key_openssh.clone());
+                        ssh_keys.push(entry);
+                        items.push(item);
+                    }
+                    Err(err) => {
+                        warn!(cipher_id = %cipher.id, %err, "failed to parse decrypted OpenSSH private key");
+                    }
+                }
             }
         }
     }
-    keys
+
+    (folders, items, ssh_keys)
+}
+
+/// Pure function that filters `type == 5` non-deleted ciphers and decrypts SSH key entries.
+pub fn extract_ssh_keys(sync_data: SyncResponse, user_key: &UserSymmetricKey) -> Vec<SshKeyEntry> {
+    extract_vault_data(sync_data, user_key).2
 }
 
 #[cfg(test)]
@@ -434,23 +589,43 @@ mod tests {
         let enc_priv = encrypt_for_test(pem.as_bytes(), &key, [2u8; 16]);
 
         let sync = SyncResponse {
+            folders: vec![],
             ciphers: vec![
                 RawCipher {
                     id: "login-1".into(),
-                    cipher_type: 1, // Login — must be ignored
+                    cipher_type: 1,
                     organization_id: None,
+                    folder_id: None,
+                    favorite: false,
+                    revision_date: None,
                     key: None,
-                    name: Some("ignored".into()),
+                    name: Some(encrypt_for_test(b"GitHub", &key, [9u8; 16])),
+                    notes: None,
                     deleted_date: None,
+                    login: Some(RawLogin {
+                        username: Some(encrypt_for_test(b"alice@example.com", &key, [8u8; 16])),
+                        password: Some(encrypt_for_test(b"s3cr3t", &key, [7u8; 16])),
+                        totp: None,
+                        uris: vec![],
+                    }),
+                    card: None,
+                    identity: None,
                     ssh_key: None,
                 },
                 RawCipher {
                     id: "ssh-deleted".into(),
                     cipher_type: 5,
                     organization_id: None,
+                    folder_id: None,
+                    favorite: false,
+                    revision_date: None,
                     key: None,
                     name: Some(enc_name.clone()),
+                    notes: None,
                     deleted_date: Some("2026-01-01T00:00:00Z".into()),
+                    login: None,
+                    card: None,
+                    identity: None,
                     ssh_key: Some(RawSshKey {
                         private_key: Some(enc_priv.clone()),
                         public_key: None,
@@ -461,9 +636,16 @@ mod tests {
                     id: "ssh-live".into(),
                     cipher_type: 5,
                     organization_id: None,
+                    folder_id: None,
+                    favorite: true,
+                    revision_date: None,
                     key: None,
                     name: Some(enc_name),
+                    notes: None,
                     deleted_date: None,
+                    login: None,
+                    card: None,
+                    identity: None,
                     ssh_key: Some(RawSshKey {
                         private_key: Some(enc_priv),
                         public_key: None,
@@ -473,8 +655,9 @@ mod tests {
             ],
         };
 
-        let entries = extract_ssh_keys(sync, &key);
-        assert_eq!(entries.len(), 1);
+        let (_folders, items, entries) = extract_vault_data(sync, &key);
+        assert_eq!(items.len(), 2); // Login + Live SSH key (deleted excluded)
+        assert_eq!(entries.len(), 1); // SSH Agent receives only type==5
         assert_eq!(entries[0].id, "ssh-live");
         assert_eq!(entries[0].name, "Work Ed25519");
         assert_eq!(entries[0].algorithm, "ssh-ed25519");
@@ -485,13 +668,21 @@ mod tests {
         let item_enc_name = encrypt_for_test(b"Item-Keyed Ed25519", &item_key, [4u8; 16]);
         let item_enc_priv = encrypt_for_test(pem.as_bytes(), &item_key, [5u8; 16]);
         let item_sync = SyncResponse {
+            folders: vec![],
             ciphers: vec![RawCipher {
                 id: "ssh-item-keyed".into(),
                 cipher_type: 5,
                 organization_id: None,
+                folder_id: None,
+                favorite: false,
+                revision_date: None,
                 key: Some(enc_item_key),
                 name: Some(item_enc_name),
+                notes: None,
                 deleted_date: None,
+                login: None,
+                card: None,
+                identity: None,
                 ssh_key: Some(RawSshKey {
                     private_key: Some(item_enc_priv),
                     public_key: None,

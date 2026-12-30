@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use vkey_core::{SshKeySummary, VkeyConfig};
+use vkey_core::{SshKeySummary, VaultFolder, VaultItem, VkeyConfig};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -92,6 +92,8 @@ pub struct DaemonStatus {
     pub email: String,
     pub server_url: String,
     pub key_count: usize,
+    pub item_count: usize,
+    pub cache_bytes: u64,
     pub agent_pipe: AgentPipeStatus,
     pub windows_hello_available: bool,
     pub windows_hello_enabled: bool,
@@ -154,6 +156,9 @@ pub enum RpcRequest {
     Lock,
     Sync,
     ListKeys,
+    ListVault,
+    ClearCache,
+    Logout,
     GetSettings,
     UpdateSettings {
         config: VkeyConfig,
@@ -169,6 +174,10 @@ pub enum RpcRequest {
 pub enum RpcResponse {
     Status(DaemonStatus),
     Keys(Vec<SshKeySummary>),
+    Vault {
+        folders: Vec<VaultFolder>,
+        items: Vec<VaultItem>,
+    },
     Settings(VkeyConfig),
     Update(UpdateInfo),
     Ok { message: String },

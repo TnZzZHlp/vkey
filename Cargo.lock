@@ -3633,8 +3633,10 @@ dependencies = [
 name = "vkey-core"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "serde",
  "serde_json",
+ "sha1",
  "ssh-key",
  "thiserror 2.0.27",
  "uuid",

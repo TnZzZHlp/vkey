@@ -1,20 +1,33 @@
-//! `vkey-ui`: On-demand GPU-rendered UI built with `anomalyco/rune` + `rune-kit`.
+//! `vkey-ui`: On-demand GPU-rendered UI built with `anomalyco/rune`,
+//! 1:1 matched to the 3 Stitch screens (`UnlockLogin`, `VaultMain`, `Settings`).
 //! Exits completely on window close so wgpu and GPU driver memory are never resident in the background.
 
-use rune::tok::{self, motion, type_};
-use rune::{AppSpec, Cx, El, TextEdit, col, el, row, text, text_input};
-use vkey_core::{LockTimeout, SshKeySummary, VkeyConfig};
-use vkey_ipc::{
-    AgentPipeStatus, DaemonStatus, RpcRequest, RpcResponse, SecretString, control_pipe_name,
-    send_ctl_request,
-};
+mod components;
+mod icons;
+mod screen_settings;
+mod screen_unlock;
+mod screen_vault;
+mod theme;
+
+use rune::{AppSpec, Cx, El, TextEdit};
+use theme::Palette;
+use vkey_core::{VaultFolder, VaultItem, VaultItemKind, VkeyConfig};
+use vkey_ipc::{DaemonStatus, RpcRequest, RpcResponse, SecretString, control_pipe_name, send_ctl_request};
 use vkey_win::pipe::current_user_sid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Keys,
-    Login,
+pub enum Screen {
+    Unlock,
+    Vault,
     Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultFilter {
+    All,
+    Favorites,
+    Kind(VaultItemKind),
+    Folder(String),
 }
 
 fn single_line_edit(initial: &str, secure: bool) -> TextEdit {
@@ -27,18 +40,29 @@ fn single_line_edit(initial: &str, secure: bool) -> TextEdit {
 }
 
 pub struct UiState {
-    ctl_pipe: Option<String>,
-    tab: Tab,
-    status: Option<DaemonStatus>,
-    keys: Vec<SshKeySummary>,
-    config: VkeyConfig,
-    server_url_input: TextEdit,
-    email_input: TextEdit,
-    password_input: TextEdit,
-    show_password: bool,
-    totp_input: TextEdit,
-    need_totp: bool,
-    banner: Option<String>,
+    pub(crate) ctl_pipe: Option<String>,
+    pub(crate) screen: Screen,
+    pub(crate) status: Option<DaemonStatus>,
+    pub(crate) folders: Vec<VaultFolder>,
+    pub(crate) items: Vec<VaultItem>,
+    pub(crate) filter: VaultFilter,
+    pub(crate) selected_item_id: Option<String>,
+    pub(crate) search_input: TextEdit,
+    pub(crate) detail_password_revealed: bool,
+    pub(crate) copy_toast: Option<String>,
+
+    pub(crate) config: VkeyConfig,
+    pub(crate) server_url_input: TextEdit,
+    pub(crate) email_input: TextEdit,
+    pub(crate) password_input: TextEdit,
+    pub(crate) show_password: bool,
+    pub(crate) totp_input: TextEdit,
+    pub(crate) need_totp: bool,
+    pub(crate) server_dropdown_open: bool,
+    pub(crate) custom_server_open: bool,
+    pub(crate) editing_account: bool,
+    /// `(is_error, message)`
+    pub(crate) banner: Option<(bool, String)>,
 }
 
 impl Default for UiState {
@@ -46,9 +70,15 @@ impl Default for UiState {
         let ctl_pipe = current_user_sid().ok().map(|sid| control_pipe_name(&sid));
         let mut s = Self {
             ctl_pipe,
-            tab: Tab::Keys,
+            screen: Screen::Unlock,
             status: None,
-            keys: Vec::new(),
+            folders: Vec::new(),
+            items: Vec::new(),
+            filter: VaultFilter::All,
+            selected_item_id: None,
+            search_input: single_line_edit("", false),
+            detail_password_revealed: false,
+            copy_toast: None,
             config: VkeyConfig::default(),
             server_url_input: single_line_edit(vkey_core::config::DEFAULT_SERVER_URL, false),
             email_input: single_line_edit("", false),
@@ -56,6 +86,9 @@ impl Default for UiState {
             show_password: false,
             totp_input: single_line_edit("", false),
             need_totp: false,
+            server_dropdown_open: false,
+            custom_server_open: false,
+            editing_account: false,
             banner: None,
         };
         s.refresh_from_daemon();
@@ -74,31 +107,101 @@ impl UiState {
         send_ctl_request(pipe, token.trim(), req).map_err(|e| format!("无法连接 vkey-daemon: {e}"))
     }
 
+    pub(crate) fn set_server_url(&mut self, url: &str) {
+        self.server_url_input = single_line_edit(url, false);
+    }
+
     pub fn refresh_from_daemon(&mut self) {
         match self.rpc(RpcRequest::Status) {
             Ok(RpcResponse::Status(st)) => {
-                if !st.unlocked {
-                    self.tab = Tab::Login;
+                if st.unlocked && self.screen == Screen::Unlock {
+                    self.screen = Screen::Vault;
+                } else if !st.unlocked && self.screen == Screen::Vault {
+                    self.screen = Screen::Unlock;
                 }
                 self.status = Some(st);
             }
-            Ok(RpcResponse::Error { message }) => self.banner = Some(message),
-            Err(e) => self.banner = Some(e),
+            Ok(RpcResponse::Error { message }) => self.banner = Some((true, message)),
+            Err(e) => self.banner = Some((true, e)),
             _ => {}
         }
 
         if let Ok(RpcResponse::Settings(cfg)) = self.rpc(RpcRequest::GetSettings) {
             self.server_url_input = single_line_edit(&cfg.server_url, false);
             self.email_input = single_line_edit(&cfg.email, false);
+            if cfg.email.trim().is_empty() {
+                self.editing_account = true;
+            }
             self.config = cfg;
         }
 
-        if let Ok(RpcResponse::Keys(keys)) = self.rpc(RpcRequest::ListKeys) {
-            self.keys = keys;
+        if let Ok(RpcResponse::Vault { folders, items }) = self.rpc(RpcRequest::ListVault) {
+            self.folders = folders;
+            self.items = items;
+            self.ensure_valid_selection();
         }
     }
 
-    fn do_login(&mut self) {
+    pub(crate) fn filtered_items(&self) -> Vec<&VaultItem> {
+        let q = self.search_input.text.trim().to_lowercase();
+        self.items
+            .iter()
+            .filter(|item| match &self.filter {
+                VaultFilter::All => true,
+                VaultFilter::Favorites => item.favorite,
+                VaultFilter::Kind(k) => item.kind == *k,
+                VaultFilter::Folder(fid) => item.folder_id.as_deref() == Some(fid.as_str()),
+            })
+            .filter(|item| {
+                if q.is_empty() {
+                    return true;
+                }
+                item.name.to_lowercase().contains(&q)
+                    || item.subtitle().to_lowercase().contains(&q)
+                    || item
+                        .notes
+                        .as_deref()
+                        .is_some_and(|n| n.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    pub(crate) fn filter_title(&self) -> String {
+        match &self.filter {
+            VaultFilter::All => "全部项目".into(),
+            VaultFilter::Favorites => "收藏夹".into(),
+            VaultFilter::Kind(k) => k.label().into(),
+            VaultFilter::Folder(fid) => self
+                .folders
+                .iter()
+                .find(|f| f.id == *fid)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "文件夹".into()),
+        }
+    }
+
+    pub(crate) fn ensure_valid_selection(&mut self) {
+        let visible_ids: Vec<String> = self
+            .filtered_items()
+            .into_iter()
+            .map(|i| i.id.clone())
+            .collect();
+        let valid = self
+            .selected_item_id
+            .as_ref()
+            .is_some_and(|id| visible_ids.contains(id));
+        if !valid {
+            self.selected_item_id = visible_ids.into_iter().next();
+            self.detail_password_revealed = false;
+        }
+    }
+
+    pub(crate) fn selected_item(&self) -> Option<&VaultItem> {
+        let id = self.selected_item_id.as_deref()?;
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    pub(crate) fn do_login(&mut self) {
         let pw = std::mem::take(&mut self.password_input.text);
         self.password_input = single_line_edit("", true);
         self.show_password = false;
@@ -114,496 +217,141 @@ impl UiState {
         match self.rpc(req) {
             Ok(RpcResponse::Ok { message }) => {
                 self.need_totp = false;
-                self.totp_input = TextEdit::new("");
-                self.banner = Some(message);
-                self.tab = Tab::Keys;
+                self.editing_account = false;
+                self.banner = Some((false, message));
+                self.screen = Screen::Vault;
                 self.refresh_from_daemon();
             }
             Ok(RpcResponse::TwoFactorRequired { .. }) => {
                 self.need_totp = true;
-                self.banner = Some("需要两步验证，请输入 6 位 TOTP 验证码".into());
+                self.banner = Some((false, "需要两步验证，请输入 6 位 TOTP 验证码".into()));
             }
             Ok(RpcResponse::Error { message }) | Err(message) => {
-                self.banner = Some(message);
+                self.banner = Some((true, message));
             }
             _ => {}
         }
     }
 
-    fn do_hello_unlock(&mut self) {
+    pub(crate) fn do_hello_unlock(&mut self) {
         let fg = vkey_win::hello::foreground_hwnd();
         let hwnd = (fg != 0).then_some(fg);
         match self.rpc(RpcRequest::UnlockWithHello { hwnd }) {
             Ok(RpcResponse::Ok { message }) => {
-                self.banner = Some(message);
-                self.tab = Tab::Keys;
+                self.banner = Some((false, message));
+                self.screen = Screen::Vault;
                 self.refresh_from_daemon();
             }
             Ok(RpcResponse::Error { message }) | Err(message) => {
-                self.banner = Some(message);
+                self.banner = Some((true, message));
             }
             _ => {}
         }
     }
 
-    fn do_lock(&mut self) {
+    pub(crate) fn do_lock(&mut self) {
         match self.rpc(RpcRequest::Lock) {
             Ok(RpcResponse::Ok { message }) => {
-                self.banner = Some(message);
-                self.keys.clear();
-                self.tab = Tab::Login;
+                self.banner = Some((false, message));
+                self.items.clear();
+                self.folders.clear();
+                self.selected_item_id = None;
+                self.screen = Screen::Unlock;
                 self.refresh_from_daemon();
             }
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some(message),
+            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
             _ => {}
         }
     }
 
-    fn do_sync(&mut self) {
+    pub(crate) fn do_sync(&mut self) {
         match self.rpc(RpcRequest::Sync) {
             Ok(RpcResponse::Ok { message }) => {
-                self.banner = Some(message);
+                self.banner = Some((false, message));
                 self.refresh_from_daemon();
             }
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some(message),
+            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
             _ => {}
         }
     }
 
-    fn save_settings(&mut self) {
+    pub(crate) fn save_settings(&mut self) {
         match self.rpc(RpcRequest::UpdateSettings {
             config: self.config.clone(),
         }) {
-            Ok(RpcResponse::Ok { message }) => self.banner = Some(message),
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some(message),
+            Ok(RpcResponse::Ok { message }) => self.banner = Some((false, message)),
+            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
             _ => {}
         }
     }
 
-    fn do_check_update(&mut self) {
-        match self.rpc(RpcRequest::CheckUpdate) {
-            Ok(RpcResponse::Update(u)) => {
-                self.banner = Some(match u.available_version {
-                    Some(v) => format!("发现新版本 v{v}（当前 v{}）", u.current_version),
-                    None => format!("已是最新版本 v{}", u.current_version),
-                });
+    pub(crate) fn do_clear_cache(&mut self) {
+        match self.rpc(RpcRequest::ClearCache) {
+            Ok(RpcResponse::Ok { message }) => {
+                self.banner = Some((false, message));
                 self.refresh_from_daemon();
             }
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some(message),
+            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
             _ => {}
         }
     }
 
-    fn do_apply_update(&mut self) {
+    pub(crate) fn do_logout(&mut self) {
+        match self.rpc(RpcRequest::Logout) {
+            Ok(RpcResponse::Ok { message }) => {
+                self.items.clear();
+                self.folders.clear();
+                self.selected_item_id = None;
+                self.editing_account = true;
+                self.screen = Screen::Unlock;
+                self.banner = Some((false, message));
+                self.refresh_from_daemon();
+            }
+            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn do_check_update(&mut self) {
+        match self.rpc(RpcRequest::CheckUpdate) {
+            Ok(RpcResponse::Update(u)) => {
+                self.banner = Some((
+                    false,
+                    match u.available_version {
+                        Some(v) => format!("发现新版本 v{v}（当前 v{}）", u.current_version),
+                        None => format!("已是最新版本 v{}", u.current_version),
+                    },
+                ));
+                self.refresh_from_daemon();
+            }
+            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn do_apply_update(&mut self) {
         match self.rpc(RpcRequest::ApplyUpdate) {
-            Ok(RpcResponse::Ok { message }) => self.banner = Some(message),
-            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some(message),
+            Ok(RpcResponse::Ok { message }) => self.banner = Some((false, message)),
+            Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
             _ => {}
         }
     }
 }
 
-fn nav_button(label: &'static str, active: bool, tab: Tab) -> El {
-    let t = tok::theme(true);
-    let accent = tok::accent(0, true);
-    el().key(label)
-        .px(12.0)
-        .py(6.0)
-        .radius(6.0)
-        .fill(if active { accent } else { t.control_off })
-        .focusable(true)
-        .motion(motion::SNAPPY)
-        .on_press(move |s: &mut UiState| s.tab = tab)
-        .child(text(label).font(type_::LABEL).color(t.text))
-}
-
-fn action_button(key: &'static str, label: &'static str, primary: bool, on_click: fn(&mut UiState)) -> El {
-    let t = tok::theme(true);
-    let accent = tok::accent(0, true);
-    el().key(key)
-        .px(14.0)
-        .py(8.0)
-        .radius(6.0)
-        .fill(if primary { accent } else { t.control_off })
-        .focusable(true)
-        .motion(motion::SNAPPY)
-        .on_press(on_click)
-        .child(text(label).font(type_::LABEL).color(t.text))
-}
-
-fn view_keys(s: &UiState) -> El {
-    let t = tok::theme(true);
-    let mut list = col().w_full().gap(8.0);
-
-    if let Some(st) = &s.status {
-        if let AgentPipeStatus::Conflict { message, .. } = &st.agent_pipe {
-            list = list.child(
-                el().w_full()
-                    .padding(10.0)
-                    .radius(6.0)
-                    .fill(t.control_off)
-                    .child(text(message.clone()).font(type_::LABEL).color(t.text)),
-            );
-        }
+pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
+    let p = Palette::resolve(s.config.theme_mode, cx.system_dark());
+    match s.screen {
+        Screen::Unlock => screen_unlock::view_unlock(s, &p),
+        Screen::Vault => screen_vault::view_vault(s, &p),
+        Screen::Settings => screen_settings::view_settings(s, &p),
     }
-
-    if s.keys.is_empty() {
-        list = list.child(
-            text("暂无已同步的 SSH 密钥（仅同步 Bitwarden type == 5 条目）")
-                .font(type_::BODY)
-                .color(t.text_secondary),
-        );
-    } else {
-        for key in &s.keys {
-            let item = col()
-                .key(format!("ssh-key-{}", key.id))
-                .w_full()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(t.control_off)
-                .gap(4.0)
-                .child(text(key.name.clone()).font(type_::BODY).color(t.text))
-                .child(
-                    text(format!("{} · {}", key.algorithm, key.fingerprint))
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                );
-            list = list.child(item);
-        }
-    }
-
-    let toolbar = row()
-        .w_full()
-        .gap(8.0)
-        .child(action_button("btn-sync", "同步密钥", true, UiState::do_sync))
-        .child(action_button("btn-lock", "立即锁定", false, UiState::do_lock));
-
-    col().key("panel-keys").w_full().gap(12.0).child(toolbar).child(list)
-}
-
-fn labeled_input(
-    key: &'static str,
-    label_text: &'static str,
-    edit: &TextEdit,
-    is_secure: bool,
-    revealed: bool,
-    accessor: fn(&mut UiState) -> &mut TextEdit,
-) -> El {
-    let t = tok::theme(true);
-    let mut field = text_input(edit, type_::BODY)
-        .key(key)
-        .label(label_text)
-        .w_full()
-        .color(t.text)
-        .on_edit(accessor);
-    if is_secure {
-        field = field.secure().revealed(revealed);
-    }
-    col()
-        .w_full()
-        .gap(4.0)
-        .child(text(label_text).font(type_::LABEL).color(t.text_secondary))
-        .child(
-            el().w_full()
-                .px(10.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(t.control_off)
-                .child(field),
-        )
-}
-
-fn view_login(s: &UiState) -> El {
-    let t = tok::theme(true);
-    let mut panel = col()
-        .key("panel-login")
-        .w_full()
-        .gap(10.0)
-        .child(labeled_input(
-            "input-server-url",
-            "服务器 URL (Bitwarden / Vaultwarden)",
-            &s.server_url_input,
-            false,
-            false,
-            |st| &mut st.server_url_input,
-        ))
-        .child(labeled_input(
-            "input-email",
-            "邮箱账号",
-            &s.email_input,
-            false,
-            false,
-            |st| &mut st.email_input,
-        ))
-        .child(labeled_input(
-            "input-password",
-            "主密码（安全掩码 · 绝不落盘）",
-            &s.password_input,
-            true,
-            s.show_password,
-            |st| &mut st.password_input,
-        ));
-
-    if s.need_totp {
-        panel = panel.child(labeled_input(
-            "input-totp",
-            "两步验证 TOTP (6 位)",
-            &s.totp_input,
-            false,
-            false,
-            |st| &mut st.totp_input,
-        ));
-    }
-
-    let toggle_pw_label = if s.show_password {
-        "隐藏密码"
-    } else {
-        "显示密码"
-    };
-    let mut actions = row()
-        .gap(8.0)
-        .child(action_button("btn-login", "主密码解锁 / 登录", true, UiState::do_login))
-        .child(
-            el().key("btn-toggle-pw")
-                .px(12.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(t.control_off)
-                .focusable(true)
-                .on_press(|st: &mut UiState| {
-                    st.show_password = !st.show_password;
-                    st.password_input.set_revealed(st.show_password);
-                })
-                .child(text(toggle_pw_label).font(type_::LABEL).color(t.text)),
-        );
-
-    if s.status.as_ref().is_some_and(|st| {
-        st.windows_hello_available && st.windows_hello_enabled && st.has_dpapi_wrapped_key
-    }) {
-        actions = actions.child(action_button(
-            "btn-hello",
-            "Windows Hello 解锁",
-            false,
-            UiState::do_hello_unlock,
-        ));
-    }
-
-    panel
-        .child(actions)
-        .child(
-            text("安全提示：DPAPI 仅对同机同账户可解，管理员强制重置账户密码可能导致密文不可恢复，请妥善保管主密码。")
-                .w_full()
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        )
-}
-
-fn view_settings(s: &UiState) -> El {
-    let t = tok::theme(true);
-    let mut timeout_row = row().gap(6.0);
-    for &preset in LockTimeout::PRESETS {
-        let active = s.config.lock_timeout == preset;
-        let btn = el()
-            .key(format!("timeout-{:?}", preset))
-            .px(10.0)
-            .py(6.0)
-            .radius(6.0)
-            .fill(if active {
-                tok::accent(0, true)
-            } else {
-                t.control_off
-            })
-            .focusable(true)
-            .on_press(move |st: &mut UiState| {
-                st.config.lock_timeout = preset;
-                st.save_settings();
-            })
-            .child(text(preset.label()).font(type_::LABEL).color(t.text));
-        timeout_row = timeout_row.child(btn);
-    }
-
-    let session_lock_label = if s.config.lock_on_session_lock {
-        "Windows 锁屏时锁定 (Win+L)：已开启"
-    } else {
-        "Windows 锁屏时锁定 (Win+L)：已关闭"
-    };
-    let suspend_lock_label = if s.config.lock_on_suspend {
-        "系统休眠时锁定：已开启"
-    } else {
-        "系统休眠时锁定：已关闭"
-    };
-    let hello_label = if s.config.windows_hello_enabled {
-        "Windows Hello 快速解锁：已开启"
-    } else {
-        "Windows Hello 快速解锁：已关闭"
-    };
-    let dpapi_recover_label = if s.config.dpapi_auto_recover {
-        "重启后自动恢复解锁 (DPAPI)：已开启"
-    } else {
-        "重启后自动恢复解锁 (DPAPI)：已关闭"
-    };
-    let startup_label = if s.config.launch_at_login {
-        "开机自启 (HKCU\\...\\Run)：已开启"
-    } else {
-        "开机自启 (HKCU\\...\\Run)：已关闭"
-    };
-
-    let toggles = col()
-        .gap(6.0)
-        .child(
-            el().key("toggle-session-lock")
-                .px(12.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.control_off)
-                .focusable(true)
-                .on_press(|st: &mut UiState| {
-                    st.config.lock_on_session_lock = !st.config.lock_on_session_lock;
-                    st.save_settings();
-                })
-                .child(text(session_lock_label).font(type_::BODY).color(t.text)),
-        )
-        .child(
-            el().key("toggle-suspend-lock")
-                .px(12.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.control_off)
-                .focusable(true)
-                .on_press(|st: &mut UiState| {
-                    st.config.lock_on_suspend = !st.config.lock_on_suspend;
-                    st.save_settings();
-                })
-                .child(text(suspend_lock_label).font(type_::BODY).color(t.text)),
-        )
-        .child(
-            el().key("toggle-hello")
-                .px(12.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.control_off)
-                .focusable(true)
-                .on_press(|st: &mut UiState| {
-                    st.config.windows_hello_enabled = !st.config.windows_hello_enabled;
-                    st.save_settings();
-                })
-                .child(text(hello_label).font(type_::BODY).color(t.text)),
-        )
-        .child(
-            el().key("toggle-dpapi-recover")
-                .px(12.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.control_off)
-                .focusable(true)
-                .on_press(|st: &mut UiState| {
-                    st.config.dpapi_auto_recover = !st.config.dpapi_auto_recover;
-                    st.save_settings();
-                })
-                .child(text(dpapi_recover_label).font(type_::BODY).color(t.text)),
-        )
-        .child(
-            el().key("toggle-startup")
-                .px(12.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(t.control_off)
-                .focusable(true)
-                .on_press(|st: &mut UiState| {
-                    st.config.launch_at_login = !st.config.launch_at_login;
-                    st.save_settings();
-                })
-                .child(text(startup_label).font(type_::BODY).color(t.text)),
-        );
-
-    let update_row = row()
-        .gap(8.0)
-        .child(action_button(
-            "btn-check-update",
-            "检查更新",
-            false,
-            UiState::do_check_update,
-        ))
-        .child(action_button(
-            "btn-apply-update",
-            "应用更新并重启",
-            true,
-            UiState::do_apply_update,
-        ));
-
-    col()
-        .key("panel-settings")
-        .w_full()
-        .gap(12.0)
-        .child(text("自动锁定超时").font(type_::BODY).color(t.text))
-        .child(timeout_row)
-        .child(toggles)
-        .child(
-            text(format!(
-                "SSH Agent 管道: {}",
-                s.config.effective_ssh_pipe_name()
-            ))
-            .font(type_::LABEL)
-            .color(t.text_secondary),
-        )
-        .child(update_row)
-}
-
-pub fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
-    let t = tok::theme(true);
-    let status_badge = match &s.status {
-        Some(st) if st.unlocked => format!("已解锁 · {} 个密钥", st.key_count),
-        Some(_) => "已锁定".to_string(),
-        None => "未连接后台服务".to_string(),
-    };
-
-    let header = row()
-        .w_full()
-        .justify_between()
-        .center_y()
-        .child(text("vkey").font(type_::TITLE).color(t.text))
-        .child(text(status_badge).font(type_::LABEL).color(t.text_secondary));
-
-    let nav = row()
-        .w_full()
-        .gap(8.0)
-        .child(nav_button("SSH 密钥", s.tab == Tab::Keys, Tab::Keys))
-        .child(nav_button("登录 / 解锁", s.tab == Tab::Login, Tab::Login))
-        .child(nav_button("设置", s.tab == Tab::Settings, Tab::Settings));
-
-    let body = match s.tab {
-        Tab::Keys => view_keys(s),
-        Tab::Login => view_login(s),
-        Tab::Settings => view_settings(s),
-    };
-
-    let mut root = col()
-        .w_full()
-        .h_full()
-        .padding(20.0)
-        .gap(14.0)
-        .fill(t.bg)
-        .child(header)
-        .child(nav);
-
-    if let Some(msg) = &s.banner {
-        root = root.child(
-            el().w_full()
-                .padding(8.0)
-                .radius(6.0)
-                .fill(t.control_off)
-                .child(text(msg.clone()).w_full().font(type_::LABEL).color(t.text)),
-        );
-    }
-
-    root.child(body)
 }
 
 /// Launches the on-demand Rune GPU window; returns (and terminates `vkey-ui`) when the window closes.
 pub fn run() {
     rune::run(AppSpec::<UiState>::new(
-        "vkey — Bitwarden SSH Agent",
-        (560.0, 560.0),
+        "VKey — Bitwarden & SSH Agent",
+        (1040.0, 680.0),
         UiState::default,
         view,
     ));
@@ -613,33 +361,127 @@ pub fn run() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+    use vkey_core::ThemeMode;
 
-    #[test]
-    fn ui_switches_tabs_headlessly() {
-        let state = UiState {
+    fn sample_state(screen: Screen) -> UiState {
+        let item_ssh = VaultItem {
+            id: "ssh-1".into(),
+            kind: VaultItemKind::SshKey,
+            name: "Work Ed25519".into(),
+            folder_id: None,
+            favorite: true,
+            revision_date: Some("2026-12-30".into()),
+            notes: None,
+            username: None,
+            password: None,
+            totp_secret: None,
+            uris: vec![],
+            cardholder_name: None,
+            card_brand: None,
+            card_number: None,
+            card_exp_month: None,
+            card_exp_year: None,
+            card_code: None,
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: Some("ssh-ed25519".into()),
+            ssh_fingerprint: Some("SHA256:test".into()),
+            ssh_public_key: Some("ssh-ed25519 AAAA test".into()),
+        };
+        let item_login = VaultItem {
+            id: "login-1".into(),
+            kind: VaultItemKind::Login,
+            name: "GitHub Enterprise".into(),
+            folder_id: None,
+            favorite: false,
+            revision_date: None,
+            notes: Some("YubiKey".into()),
+            username: Some("alice@studio.dev".into()),
+            password: Some("super-secret-pw".into()),
+            totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
+            uris: vec!["https://github.com".into()],
+            cardholder_name: None,
+            card_brand: None,
+            card_number: None,
+            card_exp_month: None,
+            card_exp_year: None,
+            card_code: None,
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: None,
+            ssh_fingerprint: None,
+            ssh_public_key: None,
+        };
+        UiState {
             ctl_pipe: Some("/tmp/nonexistent-vkey-test.sock".into()),
-            tab: Tab::Keys,
+            screen,
             status: None,
-            keys: vec![],
+            folders: vec![],
+            items: vec![item_ssh, item_login],
+            filter: VaultFilter::All,
+            selected_item_id: Some("ssh-1".into()),
+            search_input: single_line_edit("", false),
+            detail_password_revealed: false,
+            copy_toast: None,
             config: VkeyConfig::default(),
             server_url_input: single_line_edit(vkey_core::config::DEFAULT_SERVER_URL, false),
-            email_input: single_line_edit("alice@example.com", false),
+            email_input: single_line_edit("alice@studio.dev", false),
             password_input: single_line_edit("", true),
             show_password: false,
             totp_input: single_line_edit("", false),
             need_totp: false,
+            server_dropdown_open: false,
+            custom_server_open: false,
+            editing_account: false,
             banner: None,
+        }
+    }
+
+    #[test]
+    fn unlock_screen_toggles_server_dropdown_and_password_visibility() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
         };
+        let mut rt = Runtime::new(sample_state(Screen::Unlock), view, (1040.0, 680.0), env);
+        rt.frame(0.0);
+        let (x, y) = rt.find("server-toggle-btn").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.server_dropdown_open);
+
+        let (px, py) = rt.find("toggle-password-btn").unwrap();
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.show_password);
+    }
+
+    #[test]
+    fn vault_screen_switches_items_and_opens_settings() {
         let env = Env {
             system_dark: true,
             scale: 1.0,
         };
-        let mut rt = Runtime::new(state, view, (560.0, 420.0), env);
+        let mut rt = Runtime::new(sample_state(Screen::Vault), view, (1040.0, 680.0), env);
         rt.frame(0.0);
-        let (x, y) = rt.find("设置").unwrap();
+        assert_eq!(rt.state.config.theme_mode, ThemeMode::System);
+
+        let (x, y) = rt.find("item-login-1").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.tab, Tab::Settings);
+        assert_eq!(rt.state.selected_item_id.as_deref(), Some("login-1"));
+
+        let (sx, sy) = rt.find("hdr-settings").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.screen, Screen::Settings);
     }
 }

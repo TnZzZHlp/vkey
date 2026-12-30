@@ -1,3 +1,4 @@
+use crate::vault::{VaultFolder, VaultItem};
 use serde::{Deserialize, Serialize};
 use ssh_key::{HashAlg, PrivateKey, PublicKey};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -146,6 +147,8 @@ pub enum VaultState {
         server_url: String,
         user_key: UserSymmetricKey,
         access_token: Zeroizing<String>,
+        folders: Vec<VaultFolder>,
+        items: Vec<VaultItem>,
         keys: Vec<SshKeyEntry>,
     },
 }
@@ -169,7 +172,8 @@ impl VaultState {
         }
     }
 
-    /// Immediately drops and zeroizes all decrypted user symmetric keys, access tokens, and SSH private keys.
+    /// Immediately drops and zeroizes all decrypted user symmetric keys, access tokens,
+    /// vault items (passwords, TOTP, cards, notes), and SSH private keys.
     pub fn lock(&mut self) {
         *self = Self::Locked;
     }
@@ -180,6 +184,8 @@ impl VaultState {
         server_url: String,
         user_key: UserSymmetricKey,
         access_token: Zeroizing<String>,
+        folders: Vec<VaultFolder>,
+        items: Vec<VaultItem>,
         keys: Vec<SshKeyEntry>,
     ) {
         *self = Self::Unlocked {
@@ -187,8 +193,24 @@ impl VaultState {
             server_url,
             user_key,
             access_token,
+            folders,
+            items,
             keys,
         };
+    }
+
+    pub fn folders(&self) -> &[VaultFolder] {
+        match self {
+            Self::Locked => &[],
+            Self::Unlocked { folders, .. } => folders,
+        }
+    }
+
+    pub fn items(&self) -> &[VaultItem] {
+        match self {
+            Self::Locked => &[],
+            Self::Unlocked { items, .. } => items,
+        }
     }
 
     pub fn keys(&self) -> &[SshKeyEntry] {
@@ -220,13 +242,25 @@ impl VaultState {
         }
     }
 
-    /// Replaces keys only if the active session matches `expected_session_id`.
-    pub fn replace_keys_for_session(&mut self, expected_session_id: u64, new_keys: Vec<SshKeyEntry>) -> bool {
+    /// Replaces vault data only if the active session matches `expected_session_id`.
+    pub fn replace_vault_for_session(
+        &mut self,
+        expected_session_id: u64,
+        new_folders: Vec<VaultFolder>,
+        new_items: Vec<VaultItem>,
+        new_keys: Vec<SshKeyEntry>,
+    ) -> bool {
         if let Self::Unlocked {
-            session_id, keys, ..
+            session_id,
+            folders,
+            items,
+            keys,
+            ..
         } = self
         {
             if *session_id == expected_session_id {
+                *folders = new_folders;
+                *items = new_items;
                 *keys = new_keys;
                 return true;
             }

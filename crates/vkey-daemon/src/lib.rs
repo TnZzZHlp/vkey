@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 use tracing::{error, info, warn};
-use vkey_bw::{BitwardenClient, BitwardenError, SyncResponse, extract_ssh_keys};
+use vkey_bw::{BitwardenClient, BitwardenError, SyncResponse, extract_vault_data};
 use vkey_core::{LockPolicy, UserSymmetricKey, VaultState, VkeyConfig};
 use vkey_ipc::{
     AgentPipeStatus, DaemonStatus, IpcRequestEnvelope, IpcResponseEnvelope, RpcRequest,
@@ -146,11 +146,16 @@ impl DaemonShared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let cache_bytes = std::fs::metadata(&self.vault_cache_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
         DaemonStatus {
             unlocked: vault.is_unlocked(),
             email: cfg.email,
             server_url: cfg.server_url,
             key_count: vault.keys().len(),
+            item_count: vault.items().len(),
+            cache_bytes,
             agent_pipe: pipe,
             windows_hello_available: is_windows_hello_available(),
             windows_hello_enabled: cfg.windows_hello_enabled,
@@ -246,20 +251,30 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
         if let Ok(blob) = std::fs::read(&shared.wrapped_key_path) {
             match unprotect_session_bundle(&blob, &fallback_server_url) {
                 Ok((user_key, access_token, server_url)) => {
-                    let cached_keys = std::fs::read_to_string(&shared.vault_cache_path)
-                        .ok()
-                        .and_then(|raw| serde_json::from_str::<SyncResponse>(&raw).ok())
-                        .map(|sync_data| extract_ssh_keys(sync_data, &user_key))
-                        .unwrap_or_default();
-                    let count = cached_keys.len();
+                    let (folders, items, cached_keys) =
+                        std::fs::read_to_string(&shared.vault_cache_path)
+                            .ok()
+                            .and_then(|raw| serde_json::from_str::<SyncResponse>(&raw).ok())
+                            .map(|sync_data| extract_vault_data(sync_data, &user_key))
+                            .unwrap_or_default();
+                    let count = items.len();
+                    let key_count = cached_keys.len();
                     let session_id = shared.next_session_id.fetch_add(1, Ordering::SeqCst);
                     shared
                         .vault
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .unlock(session_id, server_url, user_key, access_token, cached_keys);
+                        .unlock(
+                            session_id,
+                            server_url,
+                            user_key,
+                            access_token,
+                            folders,
+                            items,
+                            cached_keys,
+                        );
                     shared.touch_activity();
-                    info!(count, "auto-recovered unlocked vault on startup via DPAPI");
+                    info!(count, key_count, "auto-recovered unlocked vault on startup via DPAPI");
                 }
                 Err(err) => warn!(%err, "startup DPAPI auto-recovery failed"),
             }
@@ -412,16 +427,18 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 Err(e) => return RpcResponse::Error { message: e.to_string() },
             };
 
-            let encrypted_ciphers = match client
-                .fetch_encrypted_ssh_ciphers(&outcome.access_token)
+            let encrypted_vault = match client
+                .fetch_encrypted_vault(&outcome.access_token)
                 .await
             {
                 Ok(c) => c,
                 Err(e) => return RpcResponse::Error { message: e.to_string() },
             };
 
-            let keys = extract_ssh_keys(encrypted_ciphers.clone(), &outcome.user_key);
-            let count = keys.len();
+            let (folders, items, keys) =
+                extract_vault_data(encrypted_vault.clone(), &outcome.user_key);
+            let item_count = items.len();
+            let key_count = keys.len();
             let session_id = shared.next_session_id.fetch_add(1, Ordering::SeqCst);
 
             // Commit atomically under vault & config locks, re-checking lock_generation & CURRENT recovery policy.
@@ -434,7 +451,7 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     };
                 }
 
-                if let Ok(json) = serde_json::to_string(&encrypted_ciphers) {
+                if let Ok(json) = serde_json::to_string(&encrypted_vault) {
                     if let Some(parent) = shared.vault_cache_path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
@@ -459,6 +476,8 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     server_url.clone(),
                     outcome.user_key,
                     outcome.access_token,
+                    folders,
+                    items,
                     keys,
                 );
                 cfg.server_url = server_url;
@@ -468,7 +487,7 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
             shared.touch_activity();
 
             RpcResponse::Ok {
-                message: format!("登录成功，已同步 {count} 个 SSH 密钥"),
+                message: format!("登录成功，已同步 {item_count} 条凭据（含 {key_count} 个 SSH 密钥）"),
             }
         }
 
@@ -546,12 +565,13 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     Err(message) => return RpcResponse::Error { message },
                 };
 
-            let cached_keys = std::fs::read_to_string(&shared.vault_cache_path)
+            let (folders, items, cached_keys) = std::fs::read_to_string(&shared.vault_cache_path)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<SyncResponse>(&raw).ok())
-                .map(|sync_data| extract_ssh_keys(sync_data, &user_key))
+                .map(|sync_data| extract_vault_data(sync_data, &user_key))
                 .unwrap_or_default();
-            let count = cached_keys.len();
+            let item_count = items.len();
+            let key_count = cached_keys.len();
 
             let session_id = shared.next_session_id.fetch_add(1, Ordering::SeqCst);
             {
@@ -569,13 +589,15 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     bound_server_url,
                     user_key,
                     access_token,
+                    folders,
+                    items,
                     cached_keys,
                 );
             }
             shared.touch_activity();
 
             RpcResponse::Ok {
-                message: format!("Windows Hello 解锁成功，已加载 {count} 个 SSH 密钥（保持解锁直至下次锁定）"),
+                message: format!("Windows Hello 解锁成功，已加载 {item_count} 条凭据（含 {key_count} 个 SSH 密钥）"),
             }
         }
 
@@ -614,21 +636,23 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 Ok(c) => c,
                 Err(e) => return RpcResponse::Error { message: e.to_string() },
             };
-            match client.fetch_encrypted_ssh_ciphers(&token).await {
-                Ok(encrypted_ciphers) => {
+            match client.fetch_encrypted_vault(&token).await {
+                Ok(encrypted_vault) => {
                     if shared.lock_generation.load(Ordering::SeqCst) != gen_before {
                         return RpcResponse::Error {
                             message: "同步期间发生锁定事件，已丢弃结果".into(),
                         };
                     }
-                    let keys = extract_ssh_keys(encrypted_ciphers.clone(), &user_key);
-                    let count = keys.len();
+                    let (folders, items, keys) =
+                        extract_vault_data(encrypted_vault.clone(), &user_key);
+                    let item_count = items.len();
+                    let key_count = keys.len();
                     let committed = {
                         let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
                         if shared.lock_generation.load(Ordering::SeqCst) != gen_before {
                             false
                         } else {
-                            vault.replace_keys_for_session(session_id, keys)
+                            vault.replace_vault_for_session(session_id, folders, items, keys)
                         }
                     };
                     if !committed {
@@ -636,12 +660,12 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                             message: "同步期间会话已变更或锁定，已丢弃结果".into(),
                         };
                     }
-                    if let Ok(json) = serde_json::to_string(&encrypted_ciphers) {
+                    if let Ok(json) = serde_json::to_string(&encrypted_vault) {
                         let _ = std::fs::write(&shared.vault_cache_path, json);
                     }
                     shared.touch_activity();
                     RpcResponse::Ok {
-                        message: format!("同步完成，共 {count} 个 SSH 密钥"),
+                        message: format!("同步完成，共 {item_count} 条凭据（含 {key_count} 个 SSH 密钥）"),
                     }
                 }
                 Err(e) => RpcResponse::Error { message: e.to_string() },
@@ -651,6 +675,41 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
         RpcRequest::ListKeys => {
             let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
             RpcResponse::Keys(vault.key_summaries())
+        }
+
+        RpcRequest::ListVault => {
+            let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+            RpcResponse::Vault {
+                folders: vault.folders().to_vec(),
+                items: vault.items().to_vec(),
+            }
+        }
+
+        RpcRequest::ClearCache => {
+            if shared.vault_cache_path.exists() {
+                if let Err(e) = std::fs::remove_file(&shared.vault_cache_path) {
+                    return RpcResponse::Error { message: e.to_string() };
+                }
+            }
+            RpcResponse::Ok {
+                message: "本地加密缓存已清除".into(),
+            }
+        }
+
+        RpcRequest::Logout => {
+            {
+                let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                shared.lock_generation.fetch_add(1, Ordering::SeqCst);
+                vault.lock();
+                let _ = std::fs::remove_file(&shared.wrapped_key_path);
+                let _ = std::fs::remove_file(&shared.vault_cache_path);
+                cfg.email.clear();
+                let _ = cfg.save(&shared.config_path);
+            }
+            RpcResponse::Ok {
+                message: "已退出登录并清除本地凭证".into(),
+            }
         }
 
         RpcRequest::GetSettings => RpcResponse::Settings(shared.config_snapshot()),

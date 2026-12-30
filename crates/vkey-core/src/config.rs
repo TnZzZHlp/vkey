@@ -56,6 +56,26 @@ impl LockTimeout {
     }
 }
 
+/// UI color theme preference (defaults to following the OS system theme).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+            Self::System => "跟随系统",
+        }
+    }
+}
+
 /// Persistent non-secret configuration stored in `%LOCALAPPDATA%\vkey\config.json`.
 /// Never stores plaintext master passwords.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +84,7 @@ pub struct VkeyConfig {
     pub server_url: String,
     pub email: String,
     pub device_id: String,
+    pub theme_mode: ThemeMode,
     pub lock_timeout: LockTimeout,
     pub lock_on_session_lock: bool,
     pub lock_on_suspend: bool,
@@ -82,6 +103,7 @@ impl Default for VkeyConfig {
             server_url: DEFAULT_SERVER_URL.to_string(),
             email: String::new(),
             device_id: Uuid::new_v4().to_string(),
+            theme_mode: ThemeMode::System,
             lock_timeout: LockTimeout::Never,
             lock_on_session_lock: false,
             lock_on_suspend: false,

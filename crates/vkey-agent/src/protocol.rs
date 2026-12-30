@@ -286,6 +286,8 @@ mod tests {
             "https://vault.bitwarden.com".into(),
             UserSymmetricKey::from_bytes(&[1u8; 64]).unwrap(),
             Zeroizing::new("tok".into()),
+            Vec::new(),
+            Vec::new(),
             vec![entry],
         );
         let vault = Arc::new(Mutex::new(state));
