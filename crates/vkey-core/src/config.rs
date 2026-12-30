@@ -24,7 +24,7 @@ pub enum LockTimeout {
 
 impl Default for LockTimeout {
     fn default() -> Self {
-        Self::Minutes(15)
+        Self::Never
     }
 }
 
@@ -82,11 +82,11 @@ impl Default for VkeyConfig {
             server_url: DEFAULT_SERVER_URL.to_string(),
             email: String::new(),
             device_id: Uuid::new_v4().to_string(),
-            lock_timeout: LockTimeout::default(),
-            lock_on_session_lock: true,
-            lock_on_suspend: true,
+            lock_timeout: LockTimeout::Never,
+            lock_on_session_lock: false,
+            lock_on_suspend: false,
             windows_hello_enabled: false,
-            dpapi_auto_recover: false,
+            dpapi_auto_recover: true,
             launch_at_login: false,
             pipe_name_override: None,
             auto_check_updates: true,

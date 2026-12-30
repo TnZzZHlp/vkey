@@ -131,7 +131,9 @@ impl UiState {
     }
 
     fn do_hello_unlock(&mut self) {
-        match self.rpc(RpcRequest::UnlockWithHello { hwnd: None }) {
+        let fg = vkey_win::hello::foreground_hwnd();
+        let hwnd = (fg != 0).then_some(fg);
+        match self.rpc(RpcRequest::UnlockWithHello { hwnd }) {
             Ok(RpcResponse::Ok { message }) => {
                 self.banner = Some(message);
                 self.tab = Tab::Keys;
@@ -420,10 +422,25 @@ fn view_settings(s: &UiState) -> El {
         timeout_row = timeout_row.child(btn);
     }
 
+    let session_lock_label = if s.config.lock_on_session_lock {
+        "Windows 锁屏时锁定 (Win+L)：已开启"
+    } else {
+        "Windows 锁屏时锁定 (Win+L)：已关闭"
+    };
+    let suspend_lock_label = if s.config.lock_on_suspend {
+        "系统休眠时锁定：已开启"
+    } else {
+        "系统休眠时锁定：已关闭"
+    };
     let hello_label = if s.config.windows_hello_enabled {
         "Windows Hello 快速解锁：已开启"
     } else {
         "Windows Hello 快速解锁：已关闭"
+    };
+    let dpapi_recover_label = if s.config.dpapi_auto_recover {
+        "重启后自动恢复解锁 (DPAPI)：已开启"
+    } else {
+        "重启后自动恢复解锁 (DPAPI)：已关闭"
     };
     let startup_label = if s.config.launch_at_login {
         "开机自启 (HKCU\\...\\Run)：已开启"
@@ -432,11 +449,37 @@ fn view_settings(s: &UiState) -> El {
     };
 
     let toggles = col()
-        .gap(8.0)
+        .gap(6.0)
+        .child(
+            el().key("toggle-session-lock")
+                .px(12.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(t.control_off)
+                .focusable(true)
+                .on_press(|st: &mut UiState| {
+                    st.config.lock_on_session_lock = !st.config.lock_on_session_lock;
+                    st.save_settings();
+                })
+                .child(text(session_lock_label).font(type_::BODY).color(t.text)),
+        )
+        .child(
+            el().key("toggle-suspend-lock")
+                .px(12.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(t.control_off)
+                .focusable(true)
+                .on_press(|st: &mut UiState| {
+                    st.config.lock_on_suspend = !st.config.lock_on_suspend;
+                    st.save_settings();
+                })
+                .child(text(suspend_lock_label).font(type_::BODY).color(t.text)),
+        )
         .child(
             el().key("toggle-hello")
                 .px(12.0)
-                .py(8.0)
+                .py(7.0)
                 .radius(6.0)
                 .fill(t.control_off)
                 .focusable(true)
@@ -447,9 +490,22 @@ fn view_settings(s: &UiState) -> El {
                 .child(text(hello_label).font(type_::BODY).color(t.text)),
         )
         .child(
+            el().key("toggle-dpapi-recover")
+                .px(12.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(t.control_off)
+                .focusable(true)
+                .on_press(|st: &mut UiState| {
+                    st.config.dpapi_auto_recover = !st.config.dpapi_auto_recover;
+                    st.save_settings();
+                })
+                .child(text(dpapi_recover_label).font(type_::BODY).color(t.text)),
+        )
+        .child(
             el().key("toggle-startup")
                 .px(12.0)
-                .py(8.0)
+                .py(7.0)
                 .radius(6.0)
                 .fill(t.control_off)
                 .focusable(true)
@@ -547,7 +603,7 @@ pub fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
 pub fn run() {
     rune::run(AppSpec::<UiState>::new(
         "vkey — Bitwarden SSH Agent",
-        (560.0, 480.0),
+        (560.0, 560.0),
         UiState::default,
         view,
     ));

@@ -1,7 +1,9 @@
 pub mod tray;
 pub mod updater;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +35,65 @@ use crate::updater::{
     CURRENT_VERSION, Schema1Manifest, StagedUpdate, check_for_update, download_and_stage_update,
     replace_current_executable,
 };
+
+/// DPAPI-protected recovery bundle stored in `%LOCALAPPDATA%\vkey\wrapped_key.dpapi`.
+/// Never stores plaintext master passwords; restores both `UserSymmetricKey` and session token
+/// so unlocking once via Windows Hello enables both SSH signing and Vault Sync until next lock.
+#[derive(Serialize, Deserialize)]
+struct DpapiSessionBundle {
+    user_key_b64: String,
+    access_token: String,
+    server_url: String,
+}
+
+fn protect_session_bundle(
+    user_key: &UserSymmetricKey,
+    access_token: &str,
+    server_url: &str,
+) -> Result<Vec<u8>, vkey_win::WinError> {
+    let raw_key = user_key.to_bytes();
+    let bundle = DpapiSessionBundle {
+        user_key_b64: B64.encode(&*raw_key),
+        access_token: access_token.to_string(),
+        server_url: server_url.to_string(),
+    };
+    let json = Zeroizing::new(
+        serde_json::to_vec(&bundle).map_err(|e| vkey_win::WinError::Api(e.to_string()))?,
+    );
+    dpapi_protect(&json)
+}
+
+fn unprotect_session_bundle(
+    blob: &[u8],
+    fallback_server_url: &str,
+) -> Result<(UserSymmetricKey, Zeroizing<String>, String), String> {
+    let plain = dpapi_unprotect(blob).map_err(|e| {
+        format!("DPAPI 解密失败（若重置过账户密码请使用主密码重新登录）: {e}")
+    })?;
+    // Support both the JSON bundle format and legacy raw 64-byte user_key blobs.
+    if plain.len() == 64 {
+        if let Some(uk) = UserSymmetricKey::from_bytes(&plain) {
+            return Ok((uk, Zeroizing::new(String::new()), fallback_server_url.to_string()));
+        }
+    }
+    let bundle: DpapiSessionBundle = serde_json::from_slice(&plain)
+        .map_err(|_| "DPAPI 恢复数据格式无效，请使用主密码重新登录".to_string())?;
+    let raw_key = Zeroizing::new(
+        B64.decode(bundle.user_key_b64.trim())
+            .map_err(|_| "DPAPI 密钥解码失败，请使用主密码重新登录".to_string())?,
+    );
+    let user_key = UserSymmetricKey::from_bytes(&raw_key)
+        .ok_or_else(|| "DPAPI 密钥长度无效，请使用主密码重新登录".to_string())?;
+    Ok((
+        user_key,
+        Zeroizing::new(bundle.access_token),
+        if bundle.server_url.is_empty() {
+            fallback_server_url.to_string()
+        } else {
+            bundle.server_url
+        },
+    ))
+}
 
 struct DaemonShared {
     config: Mutex<VkeyConfig>,
@@ -153,6 +214,8 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
     let pipe_name = config.effective_ssh_pipe_name().to_string();
     let auto_check_updates = config.auto_check_updates;
     let needs_onboarding = config.email.trim().is_empty();
+    let dpapi_auto_recover = config.dpapi_auto_recover;
+    let fallback_server_url = config.server_url.clone();
 
     let shared = Arc::new(DaemonShared {
         lock_policy: Mutex::new(LockPolicy::new(config.lock_timeout, Instant::now())),
@@ -177,6 +240,31 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
         next_session_id: AtomicU64::new(1),
         shutdown: Notify::new(),
     });
+
+    // Explicit opt-in DPAPI auto-recovery on daemon startup (for "Never Lock across reboot").
+    if dpapi_auto_recover && shared.wrapped_key_path.exists() {
+        if let Ok(blob) = std::fs::read(&shared.wrapped_key_path) {
+            match unprotect_session_bundle(&blob, &fallback_server_url) {
+                Ok((user_key, access_token, server_url)) => {
+                    let cached_keys = std::fs::read_to_string(&shared.vault_cache_path)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<SyncResponse>(&raw).ok())
+                        .map(|sync_data| extract_ssh_keys(sync_data, &user_key))
+                        .unwrap_or_default();
+                    let count = cached_keys.len();
+                    let session_id = shared.next_session_id.fetch_add(1, Ordering::SeqCst);
+                    shared
+                        .vault
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .unlock(session_id, server_url, user_key, access_token, cached_keys);
+                    shared.touch_activity();
+                    info!(count, "auto-recovered unlocked vault on startup via DPAPI");
+                }
+                Err(err) => warn!(%err, "startup DPAPI auto-recovery failed"),
+            }
+        }
+    }
 
     // Bind control IPC endpoint BEFORE entering main loop; fail closed if binding fails.
     let ctl_listener = bind_control_listener(&ctl_pipe)?;
@@ -354,8 +442,11 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 }
 
                 if cfg.windows_hello_enabled || cfg.dpapi_auto_recover {
-                    let raw = outcome.user_key.to_bytes();
-                    if let Ok(blob) = dpapi_protect(&*raw) {
+                    if let Ok(blob) = protect_session_bundle(
+                        &outcome.user_key,
+                        &outcome.access_token,
+                        &server_url,
+                    ) {
                         if let Some(parent) = shared.wrapped_key_path.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
@@ -449,21 +540,11 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 Ok(b) => b,
                 Err(e) => return RpcResponse::Error { message: e.to_string() },
             };
-            let raw_key = match dpapi_unprotect(&blob) {
-                Ok(k) => k,
-                Err(e) => {
-                    return RpcResponse::Error {
-                        message: format!(
-                            "DPAPI 解密失败（若重置过账户密码请使用主密码重新登录）: {e}"
-                        ),
-                    };
-                }
-            };
-            let Some(user_key) = UserSymmetricKey::from_bytes(&raw_key) else {
-                return RpcResponse::Error {
-                    message: "DPAPI 密钥长度无效，请使用主密码重新登录".into(),
+            let (user_key, access_token, bound_server_url) =
+                match unprotect_session_bundle(&blob, &cfg.server_url) {
+                    Ok(v) => v,
+                    Err(message) => return RpcResponse::Error { message },
                 };
-            };
 
             let cached_keys = std::fs::read_to_string(&shared.vault_cache_path)
                 .ok()
@@ -485,16 +566,16 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 }
                 vault.unlock(
                     session_id,
-                    cur_cfg.server_url.clone(),
+                    bound_server_url,
                     user_key,
-                    Zeroizing::new(String::new()),
+                    access_token,
                     cached_keys,
                 );
             }
             shared.touch_activity();
 
             RpcResponse::Ok {
-                message: format!("Windows Hello 解锁成功，已加载 {count} 个 SSH 密钥"),
+                message: format!("Windows Hello 解锁成功，已加载 {count} 个 SSH 密钥（保持解锁直至下次锁定）"),
             }
         }
 
@@ -612,9 +693,12 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
 
                 // Enforce Windows Hello / DPAPI recovery lifecycle atomically with config commit.
                 if config.windows_hello_enabled || config.dpapi_auto_recover {
-                    if let Some(uk) = vault.user_key() {
-                        let raw = uk.to_bytes();
-                        if let Ok(blob) = dpapi_protect(&*raw) {
+                    if let (Some(uk), Some(tok), Some(srv)) = (
+                        vault.user_key(),
+                        vault.access_token(),
+                        vault.session_server_url(),
+                    ) {
+                        if let Ok(blob) = protect_session_bundle(uk, tok, srv) {
                             if let Some(parent) = shared.wrapped_key_path.parent() {
                                 let _ = std::fs::create_dir_all(parent);
                             }

@@ -5,6 +5,21 @@ use zeroize::Zeroizing;
 #[cfg(windows)]
 const DPAPI_ENTROPY: &[u8] = b"vkey-v1-dpapi-user-key";
 
+/// Returns the current foreground window `HWND` on Windows (used by `vkey-ui` so
+/// `IUserConsentVerifierInterop` anchors the Windows Hello dialog to the visible UI window).
+pub fn foreground_hwnd() -> isize {
+    #[cfg(windows)]
+    {
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// Checks if Windows Hello (`UserConsentVerifier`) is available for the current user.
 pub fn is_windows_hello_available() -> bool {
     #[cfg(windows)]
@@ -69,10 +84,19 @@ mod win_impl {
     use windows::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
-    use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+    use windows::Win32::System::WinRT::{
+        IUserConsentVerifierInterop, RO_INIT_MULTITHREADED, RoInitialize,
+    };
     use windows::core::{HSTRING, factory};
 
+    fn ensure_winrt_init() {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+    }
+
     pub fn is_hello_available_win() -> bool {
+        ensure_winrt_init();
         let Ok(op) = UserConsentVerifier::CheckAvailabilityAsync() else {
             return false;
         };
@@ -80,6 +104,7 @@ mod win_impl {
     }
 
     pub fn request_hello_win(hwnd: isize, message: &str) -> Result<bool, WinError> {
+        ensure_winrt_init();
         let msg = HSTRING::from(message);
         let op: IAsyncOperation<UserConsentVerificationResult> = if hwnd != 0 {
             let interop: IUserConsentVerifierInterop =
