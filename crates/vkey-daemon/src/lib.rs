@@ -699,7 +699,11 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     message: format!("替换成功但拉起新进程失败，请手动重启 vkey: {e}"),
                 };
             }
-            shared.shutdown.notify_waiters();
+            let s_exit = shared.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                s_exit.shutdown.notify_waiters();
+            });
 
             RpcResponse::Ok {
                 message: "更新已验证并替换，正在重启 vkey-daemon".into(),
@@ -708,7 +712,11 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
 
         RpcRequest::Shutdown => {
             shared.lock_vault("ipc_shutdown");
-            shared.shutdown.notify_waiters();
+            let s_exit = shared.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                s_exit.shutdown.notify_waiters();
+            });
             RpcResponse::Ok {
                 message: "vkey-daemon 正在退出".into(),
             }

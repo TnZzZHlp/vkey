@@ -17,6 +17,15 @@ enum Tab {
     Settings,
 }
 
+fn single_line_edit(initial: &str, secure: bool) -> TextEdit {
+    let mut e = TextEdit::new(initial);
+    if secure {
+        e.set_secure(true);
+    }
+    e.set_single_line(true);
+    e
+}
+
 pub struct UiState {
     ctl_pipe: Option<String>,
     tab: Tab,
@@ -26,6 +35,7 @@ pub struct UiState {
     server_url_input: TextEdit,
     email_input: TextEdit,
     password_input: TextEdit,
+    show_password: bool,
     totp_input: TextEdit,
     need_totp: bool,
     banner: Option<String>,
@@ -40,10 +50,11 @@ impl Default for UiState {
             status: None,
             keys: Vec::new(),
             config: VkeyConfig::default(),
-            server_url_input: TextEdit::new(vkey_core::config::DEFAULT_SERVER_URL),
-            email_input: TextEdit::new(""),
-            password_input: TextEdit::new("").secure(),
-            totp_input: TextEdit::new(""),
+            server_url_input: single_line_edit(vkey_core::config::DEFAULT_SERVER_URL, false),
+            email_input: single_line_edit("", false),
+            password_input: single_line_edit("", true),
+            show_password: false,
+            totp_input: single_line_edit("", false),
             need_totp: false,
             banner: None,
         };
@@ -77,8 +88,8 @@ impl UiState {
         }
 
         if let Ok(RpcResponse::Settings(cfg)) = self.rpc(RpcRequest::GetSettings) {
-            self.server_url_input = TextEdit::new(&cfg.server_url);
-            self.email_input = TextEdit::new(&cfg.email);
+            self.server_url_input = single_line_edit(&cfg.server_url, false);
+            self.email_input = single_line_edit(&cfg.email, false);
             self.config = cfg;
         }
 
@@ -89,13 +100,14 @@ impl UiState {
 
     fn do_login(&mut self) {
         let pw = std::mem::take(&mut self.password_input.text);
-        self.password_input = TextEdit::new("").secure();
+        self.password_input = single_line_edit("", true);
+        self.show_password = false;
         let totp = std::mem::take(&mut self.totp_input.text);
-        self.totp_input = TextEdit::new("");
+        self.totp_input = single_line_edit("", false);
         let totp_trimmed = totp.trim().to_string();
         let req = RpcRequest::Login {
-            server_url: self.server_url_input.text.clone(),
-            email: self.email_input.text.clone(),
+            server_url: self.server_url_input.text.trim().to_string(),
+            email: self.email_input.text.trim().to_string(),
             master_password: SecretString(pw),
             totp_code: (!totp_trimmed.is_empty()).then(|| SecretString(totp_trimmed)),
         };
@@ -272,6 +284,7 @@ fn labeled_input(
     label_text: &'static str,
     edit: &TextEdit,
     is_secure: bool,
+    revealed: bool,
     accessor: fn(&mut UiState) -> &mut TextEdit,
 ) -> El {
     let t = tok::theme(true);
@@ -282,7 +295,7 @@ fn labeled_input(
         .color(t.text)
         .on_edit(accessor);
     if is_secure {
-        field = field.secure();
+        field = field.secure().revealed(revealed);
     }
     col()
         .w_full()
@@ -309,12 +322,14 @@ fn view_login(s: &UiState) -> El {
             "服务器 URL (Bitwarden / Vaultwarden)",
             &s.server_url_input,
             false,
+            false,
             |st| &mut st.server_url_input,
         ))
         .child(labeled_input(
             "input-email",
             "邮箱账号",
             &s.email_input,
+            false,
             false,
             |st| &mut st.email_input,
         ))
@@ -323,6 +338,7 @@ fn view_login(s: &UiState) -> El {
             "主密码（安全掩码 · 绝不落盘）",
             &s.password_input,
             true,
+            s.show_password,
             |st| &mut st.password_input,
         ));
 
@@ -332,13 +348,32 @@ fn view_login(s: &UiState) -> El {
             "两步验证 TOTP (6 位)",
             &s.totp_input,
             false,
+            false,
             |st| &mut st.totp_input,
         ));
     }
 
+    let toggle_pw_label = if s.show_password {
+        "隐藏密码"
+    } else {
+        "显示密码"
+    };
     let mut actions = row()
         .gap(8.0)
-        .child(action_button("btn-login", "主密码解锁 / 登录", true, UiState::do_login));
+        .child(action_button("btn-login", "主密码解锁 / 登录", true, UiState::do_login))
+        .child(
+            el().key("btn-toggle-pw")
+                .px(12.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(t.control_off)
+                .focusable(true)
+                .on_press(|st: &mut UiState| {
+                    st.show_password = !st.show_password;
+                    st.password_input.set_revealed(st.show_password);
+                })
+                .child(text(toggle_pw_label).font(type_::LABEL).color(t.text)),
+        );
 
     if s.status.as_ref().is_some_and(|st| {
         st.windows_hello_available && st.windows_hello_enabled && st.has_dpapi_wrapped_key
@@ -355,6 +390,7 @@ fn view_login(s: &UiState) -> El {
         .child(actions)
         .child(
             text("安全提示：DPAPI 仅对同机同账户可解，管理员强制重置账户密码可能导致密文不可恢复，请妥善保管主密码。")
+                .w_full()
                 .font(type_::LABEL)
                 .color(t.text_secondary),
         )
@@ -500,7 +536,7 @@ pub fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 .padding(8.0)
                 .radius(6.0)
                 .fill(t.control_off)
-                .child(text(msg.clone()).font(type_::LABEL).color(t.text)),
+                .child(text(msg.clone()).w_full().font(type_::LABEL).color(t.text)),
         );
     }
 
@@ -511,7 +547,7 @@ pub fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
 pub fn run() {
     rune::run(AppSpec::<UiState>::new(
         "vkey — Bitwarden SSH Agent",
-        (560.0, 420.0),
+        (560.0, 480.0),
         UiState::default,
         view,
     ));
@@ -530,10 +566,11 @@ mod tests {
             status: None,
             keys: vec![],
             config: VkeyConfig::default(),
-            server_url_input: TextEdit::new(vkey_core::config::DEFAULT_SERVER_URL),
-            email_input: TextEdit::new("alice@example.com"),
-            password_input: TextEdit::new("").secure(),
-            totp_input: TextEdit::new(""),
+            server_url_input: single_line_edit(vkey_core::config::DEFAULT_SERVER_URL, false),
+            email_input: single_line_edit("alice@example.com", false),
+            password_input: single_line_edit("", true),
+            show_password: false,
+            totp_input: single_line_edit("", false),
             need_totp: false,
             banner: None,
         };

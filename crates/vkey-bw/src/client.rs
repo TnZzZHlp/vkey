@@ -2,6 +2,7 @@ use crate::crypto::{CryptoError, decrypt_enc_string, decrypt_string};
 use crate::kdf::{
     KdfConfig, KdfError, derive_master_key, derive_master_password_hash, stretch_master_key,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64_URL};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -72,10 +73,38 @@ struct TokenSuccessResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct TokenErrorModel {
+    message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct TokenErrorResponse {
+    error: Option<String>,
     error_description: Option<String>,
+    message: Option<String>,
+    #[serde(rename = "errorModel")]
+    error_model: Option<TokenErrorModel>,
     #[serde(rename = "TwoFactorProviders")]
-    two_factor_providers: Option<Vec<String>>,
+    two_factor_providers: Option<Vec<serde_json::Value>>,
+}
+
+impl TokenErrorResponse {
+    fn best_message(&self) -> Option<String> {
+        let candidates = [
+            self.error_description.as_deref(),
+            self.message.as_deref(),
+            self.error_model
+                .as_ref()
+                .and_then(|m| m.message.as_deref()),
+            self.error.as_deref(),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,13 +199,15 @@ impl BitwardenClient {
         .map_err(|e| BitwardenError::Kdf(KdfError::InvalidParameters(e.to_string())))??;
 
         let url = format!("{}/connect/token", self.endpoints.identity_base);
+        let auth_email_hdr = B64_URL.encode(email.trim().to_lowercase().as_bytes());
+        let device_type = if cfg!(windows) { "6" } else { "8" };
         let mut form: Vec<(&str, Zeroizing<String>)> = vec![
             ("grant_type", Zeroizing::new("password".to_string())),
             ("username", Zeroizing::new(email.trim().to_string())),
             ("password", password_hash),
             ("scope", Zeroizing::new("api offline_access".to_string())),
             ("client_id", Zeroizing::new("cli".to_string())),
-            ("deviceType", Zeroizing::new("8".to_string())),
+            ("deviceType", Zeroizing::new(device_type.to_string())),
             ("deviceIdentifier", Zeroizing::new(device_id.to_string())),
             ("deviceName", Zeroizing::new("vkey".to_string())),
         ];
@@ -188,7 +219,13 @@ impl BitwardenClient {
         }
 
         let form_refs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let resp = self.http.post(&url).form(&form_refs).send().await?;
+        let resp = self
+            .http
+            .post(&url)
+            .header("Auth-Email", auth_email_hdr)
+            .form(&form_refs)
+            .send()
+            .await?;
         drop(form_refs);
         drop(form);
 
@@ -197,12 +234,25 @@ impl BitwardenClient {
 
         if !status.is_success() {
             if let Ok(err_resp) = serde_json::from_str::<TokenErrorResponse>(&body) {
-                if let Some(providers) = err_resp.two_factor_providers {
-                    return Err(BitwardenError::TwoFactorRequired { providers });
+                if let Some(providers) = err_resp
+                    .two_factor_providers
+                    .as_ref()
+                    .filter(|p| !p.is_empty())
+                {
+                    let list = providers
+                        .iter()
+                        .map(|v| match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect();
+                    return Err(BitwardenError::TwoFactorRequired { providers: list });
                 }
                 return Err(BitwardenError::Server {
                     status: status.as_u16(),
-                    message: err_resp.error_description.unwrap_or_else(|| body.to_string()),
+                    message: err_resp
+                        .best_message()
+                        .unwrap_or_else(|| body.to_string()),
                 });
             }
             return Err(BitwardenError::Server {

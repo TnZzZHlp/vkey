@@ -3,4 +3,5 @@
 *.dpapi
 *.key
 .vkey-update-signing.key
+.agents/
 .DS_Store
