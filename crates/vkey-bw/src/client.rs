@@ -4,6 +4,7 @@ use crate::kdf::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64_URL};
 use reqwest::Client;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
@@ -149,8 +150,17 @@ pub struct BitwardenClient {
 impl BitwardenClient {
     pub fn new(server_url: &str) -> Result<Self, BitwardenError> {
         let endpoints = ServerEndpoints::from_server_url(server_url)?;
+        // Bitwarden / Vaultwarden hides `type == 5` (SSH Key) ciphers from `/api/sync` unless
+        // the client advertises a modern `Bitwarden-Client-Name` and `Bitwarden-Client-Version`.
+        let mut headers = HeaderMap::new();
+        headers.insert("Bitwarden-Client-Name", HeaderValue::from_static("desktop"));
+        headers.insert(
+            "Bitwarden-Client-Version",
+            HeaderValue::from_static("2025.12.0"),
+        );
         let http = Client::builder()
-            .user_agent("vkey/0.1.0")
+            .user_agent("Bitwarden_Desktop/2025.12.0 (Windows; vkey/0.1.0)")
+            .default_headers(headers)
             .build()?;
         Ok(Self { http, endpoints })
     }
@@ -206,7 +216,7 @@ impl BitwardenClient {
             ("username", Zeroizing::new(email.trim().to_string())),
             ("password", password_hash),
             ("scope", Zeroizing::new("api offline_access".to_string())),
-            ("client_id", Zeroizing::new("cli".to_string())),
+            ("client_id", Zeroizing::new("desktop".to_string())),
             ("deviceType", Zeroizing::new(device_type.to_string())),
             ("deviceIdentifier", Zeroizing::new(device_id.to_string())),
             ("deviceName", Zeroizing::new("vkey".to_string())),
