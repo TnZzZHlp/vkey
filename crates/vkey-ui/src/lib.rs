@@ -21,6 +21,23 @@ use zeroize::Zeroizing;
 const COPY_TOAST_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelativeSyncTime {
+    JustNow,
+    Minutes(u64),
+    Hours(u64),
+    Days(u64),
+    ClockSkew,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SyncPillDisplayKey {
+    pub(crate) last_sync_at: Option<u64>,
+    pub(crate) relative: Option<RelativeSyncTime>,
+    pub(crate) last_sync_error: bool,
+    pub(crate) sync_revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AsyncRpcKind {
     Login,
     HelloUnlock,
@@ -155,6 +172,7 @@ pub(crate) fn normalize_server_url(raw: &str) -> Result<String, String> {
 
 pub struct UiState {
     pub(crate) ctl_pipe: Option<String>,
+    pub(crate) ipc_token_path: std::path::PathBuf,
     pub(crate) screen: Screen,
     pub(crate) status: Option<DaemonStatus>,
     pub(crate) active_session_id: Option<u64>,
@@ -188,6 +206,15 @@ pub struct UiState {
     pub(crate) confirm_logout: bool,
     /// `(is_error, message)`
     pub(crate) banner: Option<(bool, String)>,
+    /// Tracks whether the most recent sync attempt failed (shown inside the top status pill).
+    pub(crate) last_sync_error: bool,
+    /// Last `DaemonStatus::sync_revision` observed from daemon (used to clear stale UI errors after tray sync).
+    pub(crate) last_seen_sync_revision: u64,
+    /// `last_seen_sync_revision` captured when the current UI sync started, so a stale failure
+    /// cannot overwrite a newer daemon sync revision (e.g. from tray sync).
+    pub(crate) pending_sync_base_revision: u64,
+    /// Tracks rendered sync pill state so the watchdog only marks dirty when visible state changes.
+    pub(crate) last_sync_display_key: Option<SyncPillDisplayKey>,
     /// Non-empty while a background RPC (Argon2id login, Windows Hello, Sync, Update) is in flight.
     pub(crate) busy_label: Option<&'static str>,
     pub(crate) busy_kind: Option<AsyncRpcKind>,
@@ -203,6 +230,7 @@ impl Default for UiState {
         let (rpc_tx, rpc_rx) = mpsc::channel();
         let mut s = Self {
             ctl_pipe,
+            ipc_token_path: VkeyConfig::ipc_token_path(),
             screen: Screen::Unlock,
             status: None,
             active_session_id: None,
@@ -232,6 +260,10 @@ impl Default for UiState {
             confirm_clear_cache: false,
             confirm_logout: false,
             banner: None,
+            last_sync_error: false,
+            last_seen_sync_revision: 0,
+            pending_sync_base_revision: 0,
+            last_sync_display_key: None,
             busy_label: None,
             busy_kind: None,
             rpc_generation: 0,
@@ -251,7 +283,7 @@ impl UiState {
             .as_deref()
             .ok_or_else(|| "无法获取当前用户 SID，已拒绝不安全的控制管道连接".to_string())?;
         let token = Zeroizing::new(
-            std::fs::read_to_string(VkeyConfig::ipc_token_path()).map_err(|e| {
+            std::fs::read_to_string(&self.ipc_token_path).map_err(|e| {
                 format!("无法读取后台 IPC 认证令牌（请确认 vkey-daemon 正在运行）: {e}")
             })?,
         );
@@ -372,6 +404,48 @@ impl UiState {
         self.busy_kind == Some(kind)
     }
 
+    pub(crate) fn apply_daemon_status(&mut self, st: DaemonStatus) {
+        if self.status.is_none() || st.sync_revision != self.last_seen_sync_revision {
+            self.last_seen_sync_revision = st.sync_revision;
+            self.last_sync_error = st.last_sync_failed;
+        }
+        self.status = Some(st);
+    }
+
+    pub(crate) fn sync_pill_content(&self, p: &Palette) -> (String, rune::Color) {
+        self.sync_pill_content_at(p, current_unix_secs())
+    }
+
+    pub(crate) fn sync_pill_content_at(&self, p: &Palette, now_secs: u64) -> (String, rune::Color) {
+        if self.is_busy_with(AsyncRpcKind::Sync) {
+            return ("正在同步…".to_string(), p.warning);
+        }
+        if self.last_sync_error || self.status.as_ref().is_some_and(|st| st.last_sync_failed) {
+            return ("同步失败".to_string(), p.error);
+        }
+        let Some(st) = &self.status else {
+            return ("后台未连接".to_string(), p.error);
+        };
+        match st.last_sync_at {
+            Some(ts) => (format_last_sync(ts, now_secs), p.secondary),
+            None => ("尚未同步".to_string(), p.on_surface_variant),
+        }
+    }
+
+    fn current_sync_display_key(&self, now_secs: u64) -> SyncPillDisplayKey {
+        let last_sync_at = self.status.as_ref().and_then(|st| st.last_sync_at);
+        let relative = last_sync_at.map(|ts| relative_sync_time(ts, now_secs));
+        let last_sync_error =
+            self.last_sync_error || self.status.as_ref().is_some_and(|st| st.last_sync_failed);
+        let sync_revision = self.status.as_ref().map_or(0, |st| st.sync_revision);
+        SyncPillDisplayKey {
+            last_sync_at,
+            relative,
+            last_sync_error,
+            sync_revision,
+        }
+    }
+
     pub(crate) fn wipe_vault_view(&mut self) {
         self.invalidate_in_flight_rpcs();
         self.folders.clear();
@@ -387,8 +461,35 @@ impl UiState {
         self.copy_toast = None;
         self.confirm_clear_cache = false;
         self.confirm_logout = false;
+        self.last_sync_error = false;
+        self.last_seen_sync_revision = 0;
+        self.pending_sync_base_revision = 0;
+        self.last_sync_display_key = None;
         self.clear_sensitive_inputs();
         self.navigate_to(Screen::Unlock);
+    }
+
+    pub(crate) fn reload_vault_items(&mut self) -> bool {
+        match self.rpc(RpcRequest::ListVault) {
+            Ok(RpcResponse::Vault { folders, items }) => {
+                self.folders = folders;
+                self.items = items;
+                self.selected_detail = None;
+                self.detail_password_revealed = false;
+                self.ensure_valid_filter();
+                self.ensure_valid_selection();
+                true
+            }
+            Ok(RpcResponse::Error { message }) | Err(message) => {
+                self.wipe_vault_view();
+                self.banner = Some((true, message));
+                false
+            }
+            _ => {
+                self.wipe_vault_view();
+                false
+            }
+        }
     }
 
     /// Revalidates that the daemon is still unlocked under the exact same `session_id`
@@ -400,12 +501,19 @@ impl UiState {
             Ok(RpcResponse::Status(st))
                 if st.unlocked && st.session_id.is_some() && st.session_id == self.active_session_id =>
             {
-                self.status = Some(st);
+                let external_sync_succeeded = self.status.is_some()
+                    && st.sync_revision != self.last_seen_sync_revision
+                    && !st.last_sync_failed
+                    && st.last_sync_at.is_some();
+                self.apply_daemon_status(st);
+                if external_sync_succeeded {
+                    return self.reload_vault_items();
+                }
                 true
             }
             Ok(RpcResponse::Status(st)) => {
                 self.wipe_vault_view();
-                self.status = Some(st);
+                self.apply_daemon_status(st);
                 self.banner = Some((true, "后台保险库已锁定或会话已变更，请重新解锁".into()));
                 false
             }
@@ -438,7 +546,7 @@ impl UiState {
                         self.navigate_to(Screen::Vault);
                     }
                 }
-                self.status = Some(st);
+                self.apply_daemon_status(st);
                 is_unlocked
             }
             Ok(RpcResponse::Error { message }) | Err(message) => {
@@ -467,22 +575,7 @@ impl UiState {
             return;
         }
 
-        match self.rpc(RpcRequest::ListVault) {
-            Ok(RpcResponse::Vault { folders, items }) => {
-                self.folders = folders;
-                self.items = items;
-                self.selected_detail = None;
-                self.ensure_valid_filter();
-                self.ensure_valid_selection();
-            }
-            Ok(RpcResponse::Error { message }) | Err(message) => {
-                self.wipe_vault_view();
-                self.banner = Some((true, message));
-            }
-            _ => {
-                self.wipe_vault_view();
-            }
-        }
+        let _ = self.reload_vault_items();
     }
 
     pub(crate) fn ensure_valid_filter(&mut self) {
@@ -587,22 +680,27 @@ impl UiState {
         if self.busy_label.is_some() {
             return;
         }
+        self.banner = None;
         let Some(pipe) = self.ctl_pipe.clone() else {
             if kind == AsyncRpcKind::Login {
                 self.clear_sensitive_inputs();
             }
-            self.banner = Some((true, "无法获取当前用户 SID，已拒绝不安全的控制管道连接".into()));
+            if kind == AsyncRpcKind::Sync {
+                self.last_sync_error = true;
+            } else {
+                self.banner = Some((true, "无法获取当前用户 SID，已拒绝不安全的控制管道连接".into()));
+            }
             return;
         };
         self.rpc_generation = self.rpc_generation.wrapping_add(1);
         let generation = self.rpc_generation;
         self.busy_label = Some(busy_label);
         self.busy_kind = Some(kind);
-        self.banner = None;
         let tx = self.rpc_tx.clone();
         let waker = self.waker.clone();
+        let token_path = self.ipc_token_path.clone();
         std::thread::spawn(move || {
-            let result = std::fs::read_to_string(VkeyConfig::ipc_token_path())
+            let result = std::fs::read_to_string(&token_path)
                 .map(Zeroizing::new)
                 .map_err(|e| format!("无法读取后台 IPC 认证令牌（请确认 vkey-daemon 正在运行）: {e}"))
                 .and_then(|token| {
@@ -676,14 +774,17 @@ impl UiState {
                 _ => {}
             },
             AsyncRpcKind::Sync => match ev.result {
-                Ok(RpcResponse::Ok { message }) => {
-                    self.banner = Some((false, message));
+                Ok(RpcResponse::Ok { .. }) => {
+                    self.last_sync_error = false;
                     self.refresh_from_daemon();
                 }
-                Ok(RpcResponse::Error { message }) | Err(message) => {
-                    self.banner = Some((true, message));
+                Ok(RpcResponse::Error { .. }) | Err(_) | Ok(_) => {
+                    // Only surface this failure if no newer daemon sync revision (e.g. tray sync)
+                    // has already superseded the revision observed when this sync started.
+                    if self.last_seen_sync_revision == self.pending_sync_base_revision {
+                        self.last_sync_error = true;
+                    }
                 }
-                _ => {}
             },
             AsyncRpcKind::CheckUpdate => match ev.result {
                 Ok(RpcResponse::Update(u)) => {
@@ -789,6 +890,11 @@ impl UiState {
     }
 
     pub(crate) fn do_sync(&mut self) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        self.last_sync_error = false;
+        self.pending_sync_base_revision = self.last_seen_sync_revision;
         self.spawn_async_rpc("正在同步密码库…", AsyncRpcKind::Sync, RpcRequest::Sync);
     }
 
@@ -822,6 +928,8 @@ impl UiState {
         self.confirm_clear_cache = false;
         match self.rpc(RpcRequest::ClearCache) {
             Ok(RpcResponse::Ok { message }) => {
+                self.last_sync_error = false;
+                self.last_sync_display_key = None;
                 self.banner = Some((false, message));
                 self.refresh_from_daemon();
             }
@@ -887,11 +995,40 @@ fn setup_session_watchdog(s: &mut UiState, waker: Waker) {
 fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub(crate) const fn relative_sync_time(last_sync_at: u64, now_secs: u64) -> RelativeSyncTime {
+    if last_sync_at > now_secs.saturating_add(60) {
+        return RelativeSyncTime::ClockSkew;
+    }
+    let elapsed = now_secs.saturating_sub(last_sync_at);
+    if elapsed < 60 {
+        RelativeSyncTime::JustNow
+    } else if elapsed < 3600 {
+        RelativeSyncTime::Minutes(elapsed / 60)
+    } else if elapsed < 86_400 {
+        RelativeSyncTime::Hours(elapsed / 3600)
+    } else {
+        RelativeSyncTime::Days(elapsed / 86_400)
+    }
+}
+
+pub(crate) fn format_last_sync(last_sync_at: u64, now_secs: u64) -> String {
+    match relative_sync_time(last_sync_at, now_secs) {
+        RelativeSyncTime::JustNow => "上次同步 刚刚".to_string(),
+        RelativeSyncTime::Minutes(m) => format!("上次同步 {m} 分钟前"),
+        RelativeSyncTime::Hours(h) => format!("上次同步 {h} 小时前"),
+        RelativeSyncTime::Days(d) => format!("上次同步 {d} 天前"),
+        RelativeSyncTime::ClockSkew => "已同步 · 时钟偏差".to_string(),
+    }
 }
 
 pub(crate) fn poll_session_watchdog(s: &mut UiState, _now: f64, _tx: &mut Tx) -> bool {
+    poll_session_watchdog_at(s, current_unix_secs())
+}
+
+pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
     let mut dirty = false;
     while let Ok(ev) = s.rpc_rx.try_recv() {
         s.handle_async_rpc_event(ev);
@@ -925,14 +1062,14 @@ pub(crate) fn poll_session_watchdog(s: &mut UiState, _now: f64, _tx: &mut Tx) ->
     // Refresh TOTP countdown & code every second while viewing an item with TOTP.
     if s.screen == Screen::Vault
         && s.selected_detail.as_ref().is_some_and(VaultItem::has_totp)
+        && now_sec != s.last_totp_tick
     {
-        let now_sec = current_unix_secs();
-        if now_sec != s.last_totp_tick {
-            s.last_totp_tick = now_sec;
-            dirty = true;
-        }
+        s.last_totp_tick = now_sec;
+        dirty = true;
     }
 
+    // Revalidate daemon session BEFORE computing sync pill display state so tray sync /
+    // external cache clears are reflected on the very same watchdog tick.
     let has_live_session =
         s.active_session_id.is_some() || s.selected_detail.is_some() || !s.items.is_empty();
     if has_live_session
@@ -941,6 +1078,16 @@ pub(crate) fn poll_session_watchdog(s: &mut UiState, _now: f64, _tx: &mut Tx) ->
     {
         dirty = true;
     }
+
+    // Refresh sync badge whenever timestamp, relative bucket, failure state, or revision changes.
+    if matches!(s.screen, Screen::Vault | Screen::Settings) {
+        let next_key = s.current_sync_display_key(now_sec);
+        if s.last_sync_display_key != Some(next_key) {
+            s.last_sync_display_key = Some(next_key);
+            dirty = true;
+        }
+    }
+
     dirty
 }
 
@@ -1080,6 +1227,7 @@ mod tests {
         let (rpc_tx, rpc_rx) = mpsc::channel();
         UiState {
             ctl_pipe: Some("/tmp/nonexistent-vkey-test.sock".into()),
+            ipc_token_path: std::path::PathBuf::from("/tmp/nonexistent-vkey-test.token"),
             screen,
             status: None,
             active_session_id: None,
@@ -1109,6 +1257,10 @@ mod tests {
             confirm_clear_cache: false,
             confirm_logout: false,
             banner: None,
+            last_sync_error: false,
+            last_seen_sync_revision: 0,
+            pending_sync_base_revision: 0,
+            last_sync_display_key: None,
             busy_label: None,
             busy_kind: None,
             rpc_generation: 0,
@@ -1562,6 +1714,9 @@ mod tests {
             key_count: 1,
             item_count: 2,
             cache_bytes: 2048,
+            last_sync_at: Some(1_700_000_000),
+            last_sync_failed: false,
+            sync_revision: 1,
             agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             },
@@ -1622,5 +1777,405 @@ mod tests {
         };
         assert!(handle_global_key(&mut st, &esc, &mut tx));
         assert!(st.search_input.text.is_empty());
+    }
+
+    #[test]
+    fn format_last_sync_covers_all_relative_ranges_and_clock_skew() {
+        assert_eq!(format_last_sync(1_000, 1_000), "上次同步 刚刚");
+        assert_eq!(format_last_sync(1_000, 1_059), "上次同步 刚刚");
+        // Small forward skew (<= 60s) treated as JustNow
+        assert_eq!(format_last_sync(1_060, 1_000), "上次同步 刚刚");
+        // Large forward skew (> 60s) explicitly reported as clock skew
+        assert_eq!(format_last_sync(1_061, 1_000), "已同步 · 时钟偏差");
+        assert_eq!(format_last_sync(90_000, 1_000), "已同步 · 时钟偏差");
+        assert_eq!(format_last_sync(1_000, 1_060), "上次同步 1 分钟前");
+        assert_eq!(format_last_sync(1_000, 4_599), "上次同步 59 分钟前");
+        assert_eq!(format_last_sync(1_000, 4_600), "上次同步 1 小时前");
+        assert_eq!(format_last_sync(1_000, 87_399), "上次同步 23 小时前");
+        assert_eq!(format_last_sync(1_000, 87_400), "上次同步 1 天前");
+        assert_eq!(format_last_sync(1_000, 260_200), "上次同步 3 天前");
+    }
+
+    #[test]
+    fn sync_pill_priority_colors_rendering_and_watchdog_transitions() {
+        let p = Palette::light();
+        let base_ts = 1_750_000_000u64;
+        let mut st = sample_state(Screen::Vault);
+        st.status = Some(DaemonStatus {
+            unlocked: true,
+            session_id: Some(7),
+            email: "alice@studio.dev".into(),
+            server_url: vkey_core::config::DEFAULT_SERVER_URL.into(),
+            key_count: 1,
+            item_count: 2,
+            cache_bytes: 1024,
+            last_sync_at: None,
+            last_sync_failed: false,
+            sync_revision: 0,
+            // Even when SSH pipe has a conflict, sync pill must stay dedicated to sync state.
+            agent_pipe: vkey_ipc::AgentPipeStatus::Conflict {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+                openssh_service_running: true,
+                message: "occupied".into(),
+            },
+            windows_hello_available: false,
+            windows_hello_enabled: false,
+            has_dpapi_wrapped_key: false,
+            session_monitor_active: true,
+            update: vkey_ipc::UpdateInfo {
+                current_version: "0.2.0".into(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            },
+        });
+
+        // 1. Never synced
+        assert_eq!(
+            st.sync_pill_content_at(&p, base_ts),
+            ("尚未同步".to_string(), p.on_surface_variant)
+        );
+
+        // 2. While syncing -> amber warning dot
+        st.busy_label = Some("正在同步密码库…");
+        st.busy_kind = Some(AsyncRpcKind::Sync);
+        assert_eq!(
+            st.sync_pill_content_at(&p, base_ts),
+            ("正在同步…".to_string(), p.warning)
+        );
+
+        // 3. Sync failure -> red error dot, NO external banner
+        let gen_err = st.rpc_generation;
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: gen_err,
+            kind: AsyncRpcKind::Sync,
+            result: Ok(RpcResponse::Error {
+                message: "network timeout".into(),
+            }),
+        });
+        assert!(st.last_sync_error);
+        assert!(st.banner.is_none());
+        assert_eq!(
+            st.sync_pill_content_at(&p, base_ts),
+            ("同步失败".to_string(), p.error)
+        );
+
+        // 4. Tray sync succeeds in background (sync_revision advances, last_sync_failed = false)
+        // -> clears UI last_sync_error and shows relative timestamp with green secondary dot.
+        let mut updated = st.status.clone().unwrap();
+        updated.last_sync_at = Some(base_ts);
+        updated.last_sync_failed = false;
+        updated.sync_revision = 1;
+        st.apply_daemon_status(updated);
+        assert!(!st.last_sync_error);
+        assert_eq!(
+            st.sync_pill_content_at(&p, base_ts + 30),
+            ("上次同步 刚刚".to_string(), p.secondary)
+        );
+
+        // 5. Out-of-order stale UI sync failure does NOT overwrite newer tray sync success
+        st.pending_sync_base_revision = 0;
+        let stale_err_gen = st.rpc_generation;
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: stale_err_gen,
+            kind: AsyncRpcKind::Sync,
+            result: Ok(RpcResponse::Error {
+                message: "stale failure".into(),
+            }),
+        });
+        assert!(!st.last_sync_error);
+        assert_eq!(
+            st.sync_pill_content_at(&p, base_ts + 30),
+            ("上次同步 刚刚".to_string(), p.secondary)
+        );
+
+        // 6. Missing ctl_pipe on sync clears stale banner and marks sync error
+        st.ctl_pipe = None;
+        st.banner = Some((false, "stale banner".into()));
+        st.do_sync();
+        assert!(st.banner.is_none());
+        assert!(st.last_sync_error);
+        assert_eq!(
+            st.sync_pill_content_at(&p, base_ts + 30),
+            ("同步失败".to_string(), p.error)
+        );
+
+        // Clear error for watchdog boundary tests
+        let mut cleared = st.status.clone().unwrap();
+        cleared.sync_revision = 2;
+        cleared.last_sync_failed = false;
+        st.apply_daemon_status(cleared);
+
+        // 7. Watchdog time boundary transitions & same-bucket no-op
+        st.last_sync_display_key = None;
+        assert!(poll_session_watchdog_at(&mut st, base_ts + 59));
+        // Still in JustNow bucket -> no extra dirty
+        assert!(!poll_session_watchdog_at(&mut st, base_ts + 59));
+        // Cross 59s -> 60s (JustNow -> Minutes(1)) -> dirty
+        assert!(poll_session_watchdog_at(&mut st, base_ts + 60));
+        // Still in Minutes(1) bucket -> no extra dirty
+        assert!(!poll_session_watchdog_at(&mut st, base_ts + 90));
+        // Cross 3599s -> 3600s (Minutes(59) -> Hours(1)) -> dirty
+        assert!(poll_session_watchdog_at(&mut st, base_ts + 3599));
+        assert!(poll_session_watchdog_at(&mut st, base_ts + 3600));
+        // Cross 86399s -> 86400s (Hours(23) -> Days(1)) -> dirty
+        assert!(poll_session_watchdog_at(&mut st, base_ts + 86_399));
+        assert!(poll_session_watchdog_at(&mut st, base_ts + 86_400));
+
+        // 8. Some -> None (external cache clear) marks dirty
+        let mut cleared_cache = st.status.clone().unwrap();
+        cleared_cache.last_sync_at = None;
+        cleared_cache.sync_revision = 3;
+        st.apply_daemon_status(cleared_cache);
+        assert!(poll_session_watchdog_at(&mut st, base_ts + 86_400));
+        assert!(!poll_session_watchdog_at(&mut st, base_ts + 86_401));
+
+        // 9. Real UI rendering on Vault & Settings at 900x580 min window size with long label:
+        //    sync-status-pill and ALL toolbar actions stay within bounds, ordered left-to-right,
+        //    and no external banner is rendered.
+        let mut long_days = st.status.clone().unwrap();
+        long_days.last_sync_at = Some(1);
+        long_days.sync_revision = 4;
+        st.apply_daemon_status(long_days);
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+
+        let mut vault_state = sample_state(Screen::Vault);
+        vault_state.status = st.status.clone();
+        vault_state.last_seen_sync_revision = st.last_seen_sync_revision;
+        let mut vrt = Runtime::new(vault_state, view, (900.0, 580.0), env);
+        vrt.frame(0.0);
+        let vault_rects = [
+            vrt.presented("vault-search-input").unwrap().0,
+            vrt.presented("sync-status-pill").unwrap().0,
+            vrt.presented("hdr-sync").unwrap().0,
+            vrt.presented("hdr-lock").unwrap().0,
+            vrt.presented("hdr-settings").unwrap().0,
+        ];
+        for [x, y, w, h] in vault_rects {
+            assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0);
+            assert!(x + w <= 900.0 && y + h <= 100.0);
+        }
+        // Badge must remain readable and not crushed
+        assert!(vault_rects[1][2] >= 80.0);
+        // Adjacent toolbar controls must not overlap horizontally
+        for pair in vault_rects.windows(2) {
+            assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5);
+        }
+        assert!(vrt.find("vault-banner").is_none());
+
+        let mut settings_state = sample_state(Screen::Settings);
+        settings_state.status = st.status.clone();
+        settings_state.last_seen_sync_revision = st.last_seen_sync_revision;
+        let mut srt = Runtime::new(settings_state, view, (900.0, 580.0), env);
+        srt.frame(0.0);
+        let settings_rects = [
+            srt.presented("btn-back-vault").unwrap().0,
+            srt.presented("sync-status-pill").unwrap().0,
+            srt.presented("set-sync").unwrap().0,
+            srt.presented("set-lock").unwrap().0,
+        ];
+        for [x, y, w, h] in settings_rects {
+            assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0);
+            assert!(x + w <= 900.0 && y + h <= 100.0);
+        }
+        assert!(settings_rects[1][2] >= 80.0);
+        for pair in settings_rects.windows(2) {
+            assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5);
+        }
+        assert!(srt.find("settings-banner").is_none());
+    }
+
+    #[test]
+    fn sync_success_fails_closed_when_post_sync_daemon_refresh_fails() {
+        let mut st = sample_state(Screen::Vault);
+        st.active_session_id = Some(99);
+        st.busy_label = Some("正在同步密码库…");
+        st.busy_kind = Some(AsyncRpcKind::Sync);
+        let rpc_gen = st.rpc_generation;
+
+        // ctl_pipe points to nonexistent socket -> refresh_from_daemon() fails -> must fail closed!
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: rpc_gen,
+            kind: AsyncRpcKind::Sync,
+            result: Ok(RpcResponse::Ok {
+                message: "同步完成".into(),
+            }),
+        });
+        assert_eq!(st.screen, Screen::Unlock);
+        assert!(st.items.is_empty());
+        assert!(st.selected_detail.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_success_event_refreshes_daemon_status_without_showing_banner() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vkey_ipc::{
+            IpcRequestEnvelope, IpcResponseEnvelope, compute_server_proof, verify_client_proof,
+        };
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp_dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "vkey-ui-sync-test-{}-{unique_nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&temp_dir.0).unwrap();
+
+        let sock_path = temp_dir.0.join("ctl.sock");
+        let token_path = temp_dir.0.join("ipc.token");
+        let test_token = "unit-test-sync-token-0123456789abcdef";
+        std::fs::write(&token_path, test_token).unwrap();
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let synced_ts = current_unix_secs();
+        let server_handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut handled = 0usize;
+            while handled < 3 && !stop_srv.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+
+                let mut len_buf = [0u8; 4];
+                stream.read_exact(&mut len_buf).unwrap();
+                let mut buf = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+                stream.read_exact(&mut buf).unwrap();
+                let IpcRequestEnvelope::Challenge { client_nonce } =
+                    serde_json::from_slice(&buf).unwrap()
+                else {
+                    panic!("expected challenge");
+                };
+                let server_nonce = "srv-nonce-1234";
+                let proof = compute_server_proof(test_token, &client_nonce, server_nonce);
+                let resp1 = serde_json::to_vec(&IpcResponseEnvelope::ChallengeResponse {
+                    server_nonce: server_nonce.into(),
+                    server_proof: proof,
+                })
+                .unwrap();
+                stream.write_all(&(resp1.len() as u32).to_be_bytes()).unwrap();
+                stream.write_all(&resp1).unwrap();
+
+                stream.read_exact(&mut len_buf).unwrap();
+                let mut buf2 = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+                stream.read_exact(&mut buf2).unwrap();
+                let IpcRequestEnvelope::Call {
+                    client_proof,
+                    request_json,
+                } = serde_json::from_slice(&buf2).unwrap()
+                else {
+                    panic!("expected call");
+                };
+                assert!(verify_client_proof(
+                    test_token,
+                    &client_nonce,
+                    server_nonce,
+                    &request_json.0,
+                    &client_proof
+                ));
+                let req: RpcRequest = serde_json::from_str(&request_json.0).unwrap();
+                let response = match req {
+                    RpcRequest::Status => RpcResponse::Status(DaemonStatus {
+                        unlocked: true,
+                        session_id: Some(99),
+                        email: "alice@studio.dev".into(),
+                        server_url: vkey_core::config::DEFAULT_SERVER_URL.into(),
+                        key_count: 1,
+                        item_count: 0,
+                        cache_bytes: 256,
+                        last_sync_at: Some(synced_ts),
+                        last_sync_failed: false,
+                        sync_revision: 5,
+                        agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
+                            pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+                        },
+                        windows_hello_available: false,
+                        windows_hello_enabled: false,
+                        has_dpapi_wrapped_key: false,
+                        session_monitor_active: true,
+                        update: vkey_ipc::UpdateInfo {
+                            current_version: "0.2.0".into(),
+                            available_version: None,
+                            release_notes: None,
+                            ready_to_apply: false,
+                        },
+                    }),
+                    RpcRequest::GetSettings => RpcResponse::Settings(VkeyConfig::default()),
+                    RpcRequest::ListVault => RpcResponse::Vault {
+                        folders: vec![],
+                        items: vec![],
+                    },
+                    other => panic!("unexpected rpc: {other:?}"),
+                };
+                let resp2 = serde_json::to_vec(&IpcResponseEnvelope::Response { response }).unwrap();
+                stream.write_all(&(resp2.len() as u32).to_be_bytes()).unwrap();
+                stream.write_all(&resp2).unwrap();
+                handled += 1;
+            }
+            assert_eq!(handled, 3, "expected Status, GetSettings, and ListVault RPCs");
+        });
+
+        let mut st = sample_state(Screen::Vault);
+        st.ctl_pipe = Some(sock_path.to_string_lossy().into_owned());
+        st.ipc_token_path = token_path;
+        st.active_session_id = Some(99);
+        st.last_sync_error = true;
+        st.busy_label = Some("正在同步密码库…");
+        st.busy_kind = Some(AsyncRpcKind::Sync);
+        let rpc_gen = st.rpc_generation;
+
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: rpc_gen,
+            kind: AsyncRpcKind::Sync,
+            result: Ok(RpcResponse::Ok {
+                message: "同步完成".into(),
+            }),
+        });
+
+        stop.store(true, Ordering::Relaxed);
+        server_handle.join().unwrap();
+
+        assert!(st.banner.is_none());
+        assert!(!st.last_sync_error);
+        assert_eq!(st.last_seen_sync_revision, 5);
+        assert_eq!(
+            st.status.as_ref().and_then(|s| s.last_sync_at),
+            Some(synced_ts)
+        );
+        let p = Palette::light();
+        assert_eq!(
+            st.sync_pill_content_at(&p, synced_ts),
+            ("上次同步 刚刚".to_string(), p.secondary)
+        );
     }
 }

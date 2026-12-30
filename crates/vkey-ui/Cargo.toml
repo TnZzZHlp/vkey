@@ -11,3 +11,6 @@ vkey-core.workspace = true
 vkey-ipc.workspace = true
 vkey-win.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

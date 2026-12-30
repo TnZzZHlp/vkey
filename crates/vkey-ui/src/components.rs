@@ -54,6 +54,8 @@ pub fn status_dot(color: Color) -> El {
 
 pub fn sync_status_pill(p: &Palette, label: String, dot_color: Color) -> El {
     row()
+        .key("sync-status-pill")
+        .max_w(220.0)
         .px(GUTTER_SM)
         .py(GUTTER_XS)
         .gap(GUTTER_XS)
@@ -62,7 +64,13 @@ pub fn sync_status_pill(p: &Palette, label: String, dot_color: Color) -> El {
         .fill(p.surface_container_low)
         .border(1.0, p.outline_variant)
         .child(status_dot(dot_color))
-        .child(text(label).font(LABEL_SM).color(p.on_surface_variant))
+        .child(
+            text(label)
+                .min_w(0.0)
+                .truncate()
+                .font(LABEL_SM)
+                .color(p.on_surface_variant),
+        )
 }
 
 pub fn icon_btn<S: 'static>(

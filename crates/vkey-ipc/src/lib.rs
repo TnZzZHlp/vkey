@@ -129,6 +129,15 @@ pub struct DaemonStatus {
     pub key_count: usize,
     pub item_count: usize,
     pub cache_bytes: u64,
+    /// Unix timestamp (seconds) of the most recent successful vault sync (or persisted cache metadata).
+    #[serde(default)]
+    pub last_sync_at: Option<u64>,
+    /// Whether the most recent daemon sync attempt failed.
+    #[serde(default)]
+    pub last_sync_failed: bool,
+    /// Monotonic revision bumped on every daemon sync state transition (login, sync ok/err, cache clear, logout).
+    #[serde(default)]
+    pub sync_revision: u64,
     pub agent_pipe: AgentPipeStatus,
     pub windows_hello_available: bool,
     pub windows_hello_enabled: bool,
@@ -473,5 +482,33 @@ mod tests {
             } if k.len() == 1 && k[0].id == "k1"
         ));
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn daemon_status_deserializes_legacy_json_without_sync_fields() {
+        let legacy = serde_json::json!({
+            "unlocked": true,
+            "session_id": 9,
+            "email": "alice@example.com",
+            "server_url": "https://vault.bitwarden.com",
+            "key_count": 1,
+            "item_count": 2,
+            "cache_bytes": 512,
+            "agent_pipe": { "state": "listening", "pipe_name": "\\\\.\\pipe\\openssh-ssh-agent" },
+            "windows_hello_available": false,
+            "windows_hello_enabled": false,
+            "has_dpapi_wrapped_key": false,
+            "session_monitor_active": true,
+            "update": {
+                "current_version": "0.2.0",
+                "available_version": null,
+                "release_notes": null,
+                "ready_to_apply": false
+            }
+        });
+        let status: DaemonStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(status.last_sync_at, None);
+        assert!(!status.last_sync_failed);
+        assert_eq!(status.sync_revision, 0);
     }
 }

@@ -75,22 +75,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                 .child(text("设置").font(TITLE_MD).color(p.on_surface)),
         );
 
-    let (pill_label, pill_dot) = if sync_busy {
-        ("正在同步…".to_string(), p.warning)
-    } else if check_busy {
-        ("正在检查更新…".to_string(), p.warning)
-    } else if apply_busy {
-        ("正在应用更新…".to_string(), p.warning)
-    } else {
-        match &s.status {
-            None => ("后台未连接".to_string(), p.error),
-            Some(st) => match &st.agent_pipe {
-                AgentPipeStatus::Listening { .. } => ("后台常驻中".to_string(), p.secondary),
-                AgentPipeStatus::Conflict { .. } => ("SSH 管道冲突".to_string(), p.error),
-                AgentPipeStatus::Error { .. } => ("SSH 管道异常".to_string(), p.error),
-            },
-        }
-    };
+    let (pill_label, pill_dot) = s.sync_pill_content(p);
 
     let right_hdr = row()
         .gap(GUTTER_SM)

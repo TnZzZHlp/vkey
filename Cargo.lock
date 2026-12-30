@@ -3708,6 +3708,7 @@ name = "vkey-ui"
 version = "0.2.0"
 dependencies = [
  "rune",
+ "serde_json",
  "tracing",
  "vkey-core",
  "vkey-ipc",

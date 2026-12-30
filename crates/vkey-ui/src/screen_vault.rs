@@ -11,7 +11,7 @@ use crate::theme::{
     BODY_MD, BODY_SM, GUTTER_LG, GUTTER_MD, GUTTER_SM, GUTTER_XS, HEADLINE_LG, LABEL_LG, LABEL_SM,
     MONO_LG, MONO_MD, MONO_SM, Palette, R_DEFAULT, R_FULL, R_LG, R_MD, R_SM, TITLE_MD,
 };
-use crate::{AsyncRpcKind, Screen, UiState, VaultFilter};
+use crate::{Screen, UiState, VaultFilter};
 use rune::tok::motion;
 use rune::{El, Icon, ScrollSpec, Tx, col, el, row, text, text_input};
 use vkey_core::{VaultItem, VaultItemKind, compute_totp_now};
@@ -800,7 +800,6 @@ fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
 
 pub fn view_vault(s: &UiState, p: &Palette) -> El {
     let any_busy = s.busy_label.is_some();
-    let sync_busy = s.is_busy_with(AsyncRpcKind::Sync);
 
     // 1. Global Desktop Toolbar
     let brand = row()
@@ -853,25 +852,7 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
         )
         .child(search_trailing);
 
-    let ssh_count = s
-        .items
-        .iter()
-        .filter(|i| i.kind == VaultItemKind::SshKey)
-        .count();
-    let (pill_label, pill_dot) = if sync_busy {
-        ("正在同步…".to_string(), p.warning)
-    } else {
-        match &s.status {
-            None => ("后台未连接".to_string(), p.error),
-            Some(st) => match &st.agent_pipe {
-                AgentPipeStatus::Listening { .. } => {
-                    (format!("SSH 就绪 · {ssh_count} 密钥"), p.secondary)
-                }
-                AgentPipeStatus::Conflict { .. } => ("SSH 管道冲突".to_string(), p.error),
-                AgentPipeStatus::Error { .. } => ("SSH 管道异常".to_string(), p.error),
-            },
-        }
-    };
+    let (pill_label, pill_dot) = s.sync_pill_content(p);
 
     let actions = row()
         .gap(GUTTER_SM)

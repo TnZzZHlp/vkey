@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
 use tracing::{error, info, warn};
 use vkey_bw::{BitwardenClient, BitwardenError, SyncResponse, extract_vault_data};
@@ -138,6 +138,117 @@ fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Serialize)]
+struct CachedVaultEnvelopeRef<'a> {
+    synced_at: u64,
+    vault: &'a SyncResponse,
+}
+
+#[derive(Deserialize)]
+struct CachedVaultEnvelope {
+    synced_at: u64,
+    vault: SyncResponse,
+}
+
+fn serialize_cached_vault(vault: &SyncResponse, synced_at: u64) -> Result<Vec<u8>, String> {
+    if synced_at == 0 {
+        return Err("系统时钟无效（早于 Unix 纪元），已拒绝写入本地缓存".to_string());
+    }
+    serde_json::to_vec(&CachedVaultEnvelopeRef { synced_at, vault }).map_err(|e| e.to_string())
+}
+
+fn read_existing_file_snapshot(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_file_if_exists(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn rollback_file(path: &std::path::Path, prev_bytes: Option<&[u8]>) -> std::io::Result<()> {
+    match prev_bytes {
+        Some(bytes) => write_file_atomic(path, bytes),
+        None => remove_file_if_exists(path),
+    }
+}
+
+fn load_cached_vault(path: &std::path::Path) -> Option<(SyncResponse, Option<u64>)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let obj = value.as_object()?;
+    if obj.contains_key("synced_at") || obj.contains_key("vault") {
+        // Strict new envelope format: require explicit `folders` & `ciphers` arrays inside `vault`
+        // and never fall back to legacy if the envelope or its inner vault is malformed.
+        let inner = obj.get("vault")?.as_object()?;
+        if !inner.get("folders").is_some_and(serde_json::Value::is_array)
+            || !inner.get("ciphers").is_some_and(serde_json::Value::is_array)
+        {
+            return None;
+        }
+        let env: CachedVaultEnvelope = serde_json::from_value(value).ok()?;
+        let ts = (env.synced_at != 0).then_some(env.synced_at)?;
+        return Some((env.vault, Some(ts)));
+    }
+    // Legacy SyncResponse format must explicitly contain at least one known vault key
+    // so empty `{}` or unrelated JSON objects are rejected as corrupted cache.
+    if !obj.contains_key("ciphers") && !obj.contains_key("folders") {
+        return None;
+    }
+    let legacy: SyncResponse = serde_json::from_value(value).ok()?;
+    let mtime = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .filter(|&ts| ts != 0);
+    Some((legacy, mtime))
+}
+
+#[cfg(test)]
+fn read_cached_sync_timestamp(path: &std::path::Path) -> Option<u64> {
+    load_cached_vault(path).and_then(|(_, ts)| ts)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SyncStatusState {
+    last_sync_at: Option<u64>,
+    last_sync_failed: bool,
+    sync_revision: u64,
+}
+
+impl SyncStatusState {
+    fn record_success(&mut self, synced_at: u64) {
+        self.last_sync_at = (synced_at != 0).then_some(synced_at);
+        self.last_sync_failed = false;
+        self.sync_revision = self.sync_revision.wrapping_add(1);
+    }
+
+    fn record_failure(&mut self) {
+        self.last_sync_failed = true;
+        self.sync_revision = self.sync_revision.wrapping_add(1);
+    }
+
+    fn clear(&mut self) {
+        self.last_sync_at = None;
+        self.last_sync_failed = false;
+        self.sync_revision = self.sync_revision.wrapping_add(1);
+    }
+}
+
 fn generate_session_id() -> u64 {
     let mut bytes = [0u8; 8];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -154,6 +265,13 @@ struct DaemonShared {
     /// Monotonically incremented on every lock event so in-flight logins/unlocks/syncs
     /// started prior to a lock can never commit after the lock occurs.
     lock_generation: AtomicU64,
+    /// Monotonically incremented on cache clear / logout / account switch so in-flight syncs
+    /// cannot recreate a deleted cache file or overwrite cleared sync metadata.
+    cache_generation: AtomicU64,
+    /// Serializes concurrent `RpcRequest::Sync` operations (UI + tray) so older responses
+    /// can never overwrite newer ones out of order.
+    sync_op_lock: tokio::sync::Mutex<()>,
+    sync_status: Mutex<SyncStatusState>,
     lock_policy: Mutex<LockPolicy>,
     agent_pipe_status: Mutex<AgentPipeStatus>,
     update_info: Mutex<UpdateInfo>,
@@ -207,9 +325,11 @@ impl DaemonShared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let cache_bytes = std::fs::metadata(&self.vault_cache_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let cache_bytes = std::fs::metadata(&self.vault_cache_path).map_or(0, |m| m.len());
+        let sync_state = *self
+            .sync_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         DaemonStatus {
             unlocked: vault.is_unlocked(),
             session_id: vault.session_id(),
@@ -218,6 +338,9 @@ impl DaemonShared {
             key_count: vault.keys().len(),
             item_count: vault.items().len(),
             cache_bytes,
+            last_sync_at: sync_state.last_sync_at,
+            last_sync_failed: sync_state.last_sync_failed,
+            sync_revision: sync_state.sync_revision,
             agent_pipe: pipe,
             windows_hello_available: is_windows_hello_available(),
             windows_hello_enabled: cfg.windows_hello_enabled,
@@ -284,6 +407,8 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
     let dpapi_auto_recover = config.dpapi_auto_recover;
     let manually_locked = config.manually_locked;
 
+    let mut initial_cache = load_cached_vault(&vault_cache_path);
+    let initial_sync_at = initial_cache.as_ref().and_then(|(_, ts)| *ts);
     let shared = Arc::new(DaemonShared {
         lock_policy: Mutex::new(LockPolicy::new(config.lock_timeout, Instant::now())),
         agent_pipe_status: Mutex::new(AgentPipeStatus::Listening {
@@ -304,6 +429,13 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
         ipc_token,
         vault: Arc::new(Mutex::new(VaultState::Locked)),
         lock_generation: AtomicU64::new(0),
+        cache_generation: AtomicU64::new(0),
+        sync_op_lock: tokio::sync::Mutex::new(()),
+        sync_status: Mutex::new(SyncStatusState {
+            last_sync_at: initial_sync_at,
+            last_sync_failed: false,
+            sync_revision: 0,
+        }),
         shutdown: Notify::new(),
     });
 
@@ -317,12 +449,10 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
                     if !dpapi_bundle_matches_account(&bundle_email, &server_url, &cfg_snap) {
                         warn!("startup DPAPI bundle account/server mismatch; skipping auto-recovery");
                     } else {
-                        let (folders, items, cached_keys) =
-                            std::fs::read_to_string(&shared.vault_cache_path)
-                                .ok()
-                                .and_then(|raw| serde_json::from_str::<SyncResponse>(&raw).ok())
-                                .map(|sync_data| extract_vault_data(sync_data, &user_key))
-                                .unwrap_or_default();
+                        let (folders, items, cached_keys) = initial_cache
+                            .take()
+                            .map(|(sync_data, _)| extract_vault_data(sync_data, &user_key))
+                            .unwrap_or_default();
                         let count = items.len();
                         let key_count = cached_keys.len();
                         let session_id = generate_session_id();
@@ -347,6 +477,8 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    // Release any unused startup cache immediately so daemon memory stays minimal.
+    drop(initial_cache);
 
     // Bind control IPC endpoint BEFORE entering main loop; fail closed if binding fails.
     let ctl_listener = bind_control_listener(&ctl_pipe)?;
@@ -532,11 +664,28 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     };
                 }
 
-                let cache_json = match serde_json::to_vec(&encrypted_vault) {
+                let synced_at = current_unix_secs();
+                let cache_json = match serialize_cached_vault(&encrypted_vault, synced_at) {
                     Ok(j) => j,
                     Err(e) => {
                         return RpcResponse::Error {
                             message: format!("序列化本地加密缓存失败: {e}"),
+                        };
+                    }
+                };
+                let prev_cache = match read_existing_file_snapshot(&shared.vault_cache_path) {
+                    Ok(snap) => snap,
+                    Err(e) => {
+                        return RpcResponse::Error {
+                            message: format!("读取现有本地加密缓存失败，已中止登录持久化: {e}"),
+                        };
+                    }
+                };
+                let prev_wrapped = match read_existing_file_snapshot(&shared.wrapped_key_path) {
+                    Ok(snap) => snap,
+                    Err(e) => {
+                        return RpcResponse::Error {
+                            message: format!("读取现有 DPAPI 封装密钥失败，已中止登录持久化: {e}"),
                         };
                     }
                 };
@@ -555,15 +704,25 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     ) {
                         Ok(blob) => {
                             if let Err(e) = write_file_atomic(&shared.wrapped_key_path, &blob) {
-                                return RpcResponse::Error {
-                                    message: format!("保存 DPAPI 封装密钥失败: {e}"),
-                                };
+                                let mut msg = format!("保存 DPAPI 封装密钥失败: {e}");
+                                if let Err(rb) =
+                                    rollback_file(&shared.vault_cache_path, prev_cache.as_deref())
+                                {
+                                    error!(%rb, "failed to roll back vault cache after DPAPI write error");
+                                    msg.push_str(&format!("（回滚本地缓存失败: {rb}）"));
+                                }
+                                return RpcResponse::Error { message: msg };
                             }
                         }
                         Err(e) => {
-                            return RpcResponse::Error {
-                                message: format!("DPAPI 封装会话密钥失败: {e}"),
-                            };
+                            let mut msg = format!("DPAPI 封装会话密钥失败: {e}");
+                            if let Err(rb) =
+                                rollback_file(&shared.vault_cache_path, prev_cache.as_deref())
+                            {
+                                error!(%rb, "failed to roll back vault cache after DPAPI protect error");
+                                msg.push_str(&format!("（回滚本地缓存失败: {rb}）"));
+                            }
+                            return RpcResponse::Error { message: msg };
                         }
                     }
                 }
@@ -573,9 +732,19 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 next_cfg.email = email;
                 next_cfg.manually_locked = false;
                 if let Err(e) = next_cfg.save(&shared.config_path) {
-                    return RpcResponse::Error {
-                        message: format!("保存配置文件失败: {e}"),
-                    };
+                    let mut msg = format!("保存配置文件失败: {e}");
+                    if let Err(rb) =
+                        rollback_file(&shared.wrapped_key_path, prev_wrapped.as_deref())
+                    {
+                        error!(%rb, "failed to roll back DPAPI key after config save error");
+                        msg.push_str(&format!("（回滚 DPAPI 密钥失败: {rb}）"));
+                    }
+                    if let Err(rb) = rollback_file(&shared.vault_cache_path, prev_cache.as_deref())
+                    {
+                        error!(%rb, "failed to roll back vault cache after config save error");
+                        msg.push_str(&format!("（回滚本地缓存失败: {rb}）"));
+                    }
+                    return RpcResponse::Error { message: msg };
                 }
                 *cfg = next_cfg;
                 vault.unlock(
@@ -587,6 +756,11 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     items,
                     keys,
                 );
+                shared
+                    .sync_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_success(synced_at);
             }
             shared.touch_activity();
 
@@ -669,10 +843,8 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     Err(message) => return RpcResponse::Error { message },
                 };
 
-            let (folders, items, cached_keys) = std::fs::read_to_string(&shared.vault_cache_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<SyncResponse>(&raw).ok())
-                .map(|sync_data| extract_vault_data(sync_data, &user_key))
+            let (folders, items, cached_keys) = load_cached_vault(&shared.vault_cache_path)
+                .map(|(sync_data, _)| extract_vault_data(sync_data, &user_key))
                 .unwrap_or_default();
             let item_count = items.len();
             let key_count = cached_keys.len();
@@ -724,9 +896,29 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
         },
 
         RpcRequest::Sync => {
+            // Capture generations and session BEFORE awaiting the serialization lock so a
+            // queued sync cannot survive a lock, logout, account switch, or cache clear.
             let gen_before = shared.lock_generation.load(Ordering::SeqCst);
+            let cache_gen_before = shared.cache_generation.load(Ordering::SeqCst);
+            let queued_session_id = {
+                let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                vault.session_id()
+            };
+            let _sync_guard = shared.sync_op_lock.lock().await;
+            if shared.lock_generation.load(Ordering::SeqCst) != gen_before
+                || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
+            {
+                return RpcResponse::Error {
+                    message: "同步排队期间会话或缓存状态已变更，已取消".into(),
+                };
+            }
             let (session_id, bound_server_url, token, user_key) = {
                 let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                if queued_session_id.is_none() || vault.session_id() != queued_session_id {
+                    return RpcResponse::Error {
+                        message: "Vault 未解锁或会话已变更，请重新登录".into(),
+                    };
+                }
                 match (
                     vault.session_id(),
                     vault.session_server_url(),
@@ -749,18 +941,45 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
             // Always send bearer token strictly to the server URL that issued this session.
             let client = match BitwardenClient::new(&bound_server_url) {
                 Ok(c) => c,
-                Err(e) => return RpcResponse::Error { message: e.to_string() },
+                Err(e) => {
+                    let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                    if shared.lock_generation.load(Ordering::SeqCst) == gen_before
+                        && shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
+                        && vault.session_id() == Some(session_id)
+                    {
+                        shared
+                            .sync_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_failure();
+                    }
+                    return RpcResponse::Error { message: e.to_string() };
+                }
             };
             match client.fetch_encrypted_vault(&token).await {
                 Ok(encrypted_vault) => {
-                    if shared.lock_generation.load(Ordering::SeqCst) != gen_before {
+                    if shared.lock_generation.load(Ordering::SeqCst) != gen_before
+                        || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
+                    {
                         return RpcResponse::Error {
-                            message: "同步期间发生锁定事件，已丢弃结果".into(),
+                            message: "同步期间发生锁定或缓存变更事件，已丢弃结果".into(),
                         };
                     }
-                    let cache_json = match serde_json::to_vec(&encrypted_vault) {
+                    let synced_at = current_unix_secs();
+                    let cache_json = match serialize_cached_vault(&encrypted_vault, synced_at) {
                         Ok(j) => j,
                         Err(e) => {
+                            let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                            if shared.lock_generation.load(Ordering::SeqCst) == gen_before
+                                && shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
+                                && vault.session_id() == Some(session_id)
+                            {
+                                shared
+                                    .sync_status
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_failure();
+                            }
                             return RpcResponse::Error {
                                 message: format!("序列化同步缓存失败: {e}"),
                             };
@@ -773,13 +992,19 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                     {
                         let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
                         if shared.lock_generation.load(Ordering::SeqCst) != gen_before
+                            || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
                             || vault.session_id() != Some(session_id)
                         {
                             return RpcResponse::Error {
-                                message: "同步期间会话已变更或锁定，已丢弃结果".into(),
+                                message: "同步期间会话或缓存状态已变更，已丢弃结果".into(),
                             };
                         }
                         if let Err(e) = write_file_atomic(&shared.vault_cache_path, &cache_json) {
+                            shared
+                                .sync_status
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_failure();
                             return RpcResponse::Error {
                                 message: format!("写入本地加密缓存失败，已中止同步提交: {e}"),
                             };
@@ -789,13 +1014,31 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                                 message: "同步期间会话已变更或锁定，已丢弃结果".into(),
                             };
                         }
+                        shared
+                            .sync_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_success(synced_at);
                     }
                     shared.touch_activity();
                     RpcResponse::Ok {
                         message: format!("同步完成，共 {item_count} 条凭据（含 {key_count} 个 SSH 密钥）"),
                     }
                 }
-                Err(e) => RpcResponse::Error { message: e.to_string() },
+                Err(e) => {
+                    let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                    if shared.lock_generation.load(Ordering::SeqCst) == gen_before
+                        && shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
+                        && vault.session_id() == Some(session_id)
+                    {
+                        shared
+                            .sync_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_failure();
+                    }
+                    RpcResponse::Error { message: e.to_string() }
+                }
             }
         }
 
@@ -839,11 +1082,16 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
         }
 
         RpcRequest::ClearCache => {
-            if shared.vault_cache_path.exists() {
-                if let Err(e) = std::fs::remove_file(&shared.vault_cache_path) {
-                    return RpcResponse::Error { message: e.to_string() };
-                }
+            let _vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+            shared.cache_generation.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = remove_file_if_exists(&shared.vault_cache_path) {
+                return RpcResponse::Error { message: e.to_string() };
             }
+            shared
+                .sync_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             RpcResponse::Ok {
                 message: "本地加密缓存已清除".into(),
             }
@@ -861,10 +1109,15 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                         errors.push(format!("删除 DPAPI 密钥失败: {e}"));
                     }
                 }
-                if shared.vault_cache_path.exists() {
-                    if let Err(e) = std::fs::remove_file(&shared.vault_cache_path) {
-                        errors.push(format!("删除本地缓存失败: {e}"));
-                    }
+                if let Err(e) = remove_file_if_exists(&shared.vault_cache_path) {
+                    errors.push(format!("删除本地缓存失败: {e}"));
+                } else {
+                    shared.cache_generation.fetch_add(1, Ordering::SeqCst);
+                    shared
+                        .sync_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                 }
                 cfg.email.clear();
                 cfg.manually_locked = true;
@@ -927,13 +1180,17 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                             };
                         }
                     }
-                    if shared.vault_cache_path.exists() {
-                        if let Err(err) = std::fs::remove_file(&shared.vault_cache_path) {
-                            return RpcResponse::Error {
-                                message: format!("切换账号时清除旧本地缓存失败: {err}"),
-                            };
-                        }
+                    if let Err(err) = remove_file_if_exists(&shared.vault_cache_path) {
+                        return RpcResponse::Error {
+                            message: format!("切换账号时清除旧本地缓存失败: {err}"),
+                        };
                     }
+                    shared.cache_generation.fetch_add(1, Ordering::SeqCst);
+                    shared
+                        .sync_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                     config.manually_locked = true;
                 } else {
                     config.manually_locked = cur_cfg.manually_locked;
@@ -1313,5 +1570,249 @@ async fn serve_control_pipe(
         tokio::spawn(async move {
             handle_authenticated_stream(stream, s).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_temp_dir(tag: &str) -> PathBuf {
+        let mut nonce = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let dir = std::env::temp_dir().join(format!("vkey-daemon-test-{tag}-{}", hex::encode(nonce)));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_test_shared(dir: &std::path::Path) -> Arc<DaemonShared> {
+        let config_path = dir.join("config.json");
+        let wrapped_key_path = dir.join("wrapped.dpapi");
+        let vault_cache_path = dir.join("vault.cache");
+        let initial_sync_at = read_cached_sync_timestamp(&vault_cache_path);
+        let config = VkeyConfig::default();
+        Arc::new(DaemonShared {
+            lock_policy: Mutex::new(LockPolicy::new(config.lock_timeout, Instant::now())),
+            agent_pipe_status: Mutex::new(AgentPipeStatus::Listening {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+            }),
+            update_info: Mutex::new(UpdateInfo {
+                current_version: CURRENT_VERSION.to_string(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            }),
+            pending_manifest: Mutex::new(None),
+            staged_update: Mutex::new(None),
+            config: Mutex::new(config),
+            config_path,
+            wrapped_key_path,
+            vault_cache_path,
+            ipc_token: Zeroizing::new("test-token".into()),
+            vault: Arc::new(Mutex::new(VaultState::Locked)),
+            lock_generation: AtomicU64::new(0),
+            cache_generation: AtomicU64::new(0),
+            sync_op_lock: tokio::sync::Mutex::new(()),
+            sync_status: Mutex::new(SyncStatusState {
+                last_sync_at: initial_sync_at,
+                last_sync_failed: false,
+                sync_revision: 0,
+            }),
+            shutdown: Notify::new(),
+        })
+    }
+
+    #[test]
+    fn cached_vault_envelope_roundtrip_legacy_fallback_and_corrupt_handling() {
+        let dir = test_temp_dir("cache-meta");
+        let path = dir.join("vault.cache");
+
+        // Missing file -> None
+        assert_eq!(read_cached_sync_timestamp(&path), None);
+
+        // Corrupt JSON -> None (never trusts mtime of corrupted file)
+        std::fs::write(&path, b"{not-valid-json").unwrap();
+        assert_eq!(read_cached_sync_timestamp(&path), None);
+
+        // Structurally valid JSON without vault fields or malformed envelope -> None
+        for bad in [
+            b"{}".as_slice(),
+            br#"{"unexpected":true}"#.as_slice(),
+            br#"{"synced_at":"invalid","vault":{"ciphers":[],"folders":[]}}"#.as_slice(),
+            br#"{"synced_at":0,"vault":{"ciphers":[],"folders":[]}}"#.as_slice(),
+            br#"{"vault":{"ciphers":[],"folders":[]}}"#.as_slice(),
+            br#"{"synced_at":1750000000,"vault":{}}"#.as_slice(),
+            br#"{"synced_at":1750000000,"vault":{"invalid":true}}"#.as_slice(),
+            br#"{"synced_at":1750000000,"vault":{"ciphers":[]}}"#.as_slice(),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(
+                read_cached_sync_timestamp(&path),
+                None,
+                "malformed cache must be rejected: {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Envelope with persisted synced_at -> exact timestamp; synced_at == 0 rejected on write
+        let empty_sync: SyncResponse = serde_json::from_str(r#"{"ciphers":[],"folders":[]}"#).unwrap();
+        assert!(serialize_cached_vault(&empty_sync, 0).is_err());
+        let bytes = serialize_cached_vault(&empty_sync, 1_750_000_123).unwrap();
+        write_file_atomic(&path, &bytes).unwrap();
+        assert_eq!(read_cached_sync_timestamp(&path), Some(1_750_000_123));
+
+        // Legacy SyncResponse without envelope -> falls back to file mtime
+        std::fs::write(&path, br#"{"ciphers":[],"folders":[]}"#).unwrap();
+        assert!(read_cached_sync_timestamp(&path).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_status_state_transitions_preserve_timestamp_on_failure_and_clear_on_reset() {
+        let mut s = SyncStatusState::default();
+        assert_eq!(s.last_sync_at, None);
+        assert!(!s.last_sync_failed);
+        assert_eq!(s.sync_revision, 0);
+
+        s.record_success(1_750_000_100);
+        assert_eq!(s.last_sync_at, Some(1_750_000_100));
+        assert!(!s.last_sync_failed);
+        assert_eq!(s.sync_revision, 1);
+
+        // Failure marks failed and bumps revision while preserving previous last_sync_at
+        s.record_failure();
+        assert_eq!(s.last_sync_at, Some(1_750_000_100));
+        assert!(s.last_sync_failed);
+        assert_eq!(s.sync_revision, 2);
+
+        // Subsequent success even within the same second clears failure and bumps revision
+        s.record_success(1_750_000_100);
+        assert_eq!(s.last_sync_at, Some(1_750_000_100));
+        assert!(!s.last_sync_failed);
+        assert_eq!(s.sync_revision, 3);
+
+        s.clear();
+        assert_eq!(s.last_sync_at, None);
+        assert!(!s.last_sync_failed);
+        assert_eq!(s.sync_revision, 4);
+    }
+
+    #[tokio::test]
+    async fn clear_cache_and_logout_reset_sync_status_and_bump_cache_generation() {
+        let dir = test_temp_dir("clear-logout");
+        let shared = make_test_shared(&dir);
+        std::fs::write(&shared.vault_cache_path, br#"{"synced_at":1750000100,"vault":{"ciphers":[],"folders":[]}}"#).unwrap();
+        shared
+            .sync_status
+            .lock()
+            .unwrap()
+            .record_success(1_750_000_100);
+        shared.sync_status.lock().unwrap().record_failure();
+
+        let st_before = shared.status();
+        assert_eq!(st_before.last_sync_at, Some(1_750_000_100));
+        assert!(st_before.last_sync_failed);
+        let cache_gen_before = shared.cache_generation.load(Ordering::SeqCst);
+
+        let resp = handle_rpc(shared.clone(), RpcRequest::ClearCache).await;
+        assert!(matches!(resp, RpcResponse::Ok { .. }));
+        assert!(!shared.vault_cache_path.exists());
+        assert!(shared.cache_generation.load(Ordering::SeqCst) > cache_gen_before);
+        let st_after_clear = shared.status();
+        assert_eq!(st_after_clear.last_sync_at, None);
+        assert!(!st_after_clear.last_sync_failed);
+        assert!(st_after_clear.sync_revision > st_before.sync_revision);
+
+        // Logout also resets sync status and bumps cache_generation
+        shared
+            .sync_status
+            .lock()
+            .unwrap()
+            .record_success(1_750_000_200);
+        let cache_gen_before_logout = shared.cache_generation.load(Ordering::SeqCst);
+        let resp = handle_rpc(shared.clone(), RpcRequest::Logout).await;
+        assert!(matches!(resp, RpcResponse::Ok { .. }));
+        assert!(shared.cache_generation.load(Ordering::SeqCst) > cache_gen_before_logout);
+        let st_after_logout = shared.status();
+        assert_eq!(st_after_logout.last_sync_at, None);
+        assert!(!st_after_logout.last_sync_failed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queued_sync_is_cancelled_when_cache_cleared_while_waiting_for_sync_lock() {
+        let dir = test_temp_dir("queued-sync-cancel");
+        let shared = make_test_shared(&dir);
+        let dummy_key = UserSymmetricKey::from_bytes(&[7u8; 64]).unwrap();
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                42,
+                "https://vault.bitwarden.com".into(),
+                dummy_key,
+                Zeroizing::new("tok".into()),
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+        // Hold sync_op_lock to simulate an active sync A while sync B queues behind it.
+        let active_guard = shared.sync_op_lock.lock().await;
+        let mut queued_fut = Box::pin(handle_rpc(shared.clone(), RpcRequest::Sync));
+
+        // Deterministically poll queued_fut once so it captures generations/session and parks
+        // on sync_op_lock.lock().await, proving it returns Pending without any fixed sleep.
+        tokio::select! {
+            biased;
+            res = &mut queued_fut => panic!("queued sync unexpectedly completed before lock release: {res:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        // ClearCache runs while sync B is deterministically parked on sync_op_lock.
+        let clear_resp = handle_rpc(shared.clone(), RpcRequest::ClearCache).await;
+        assert!(matches!(clear_resp, RpcResponse::Ok { .. }));
+
+        // Release sync A's lock -> queued sync B must see bumped cache_generation and cancel immediately.
+        drop(active_guard);
+        let queued_resp = tokio::time::timeout(Duration::from_secs(2), queued_fut)
+            .await
+            .expect("queued sync timed out after lock release");
+        assert!(matches!(queued_resp, RpcResponse::Error { ref message } if message.contains("已取消")));
+        assert!(!shared.vault_cache_path.exists());
+        let st = shared.status();
+        assert_eq!(st.last_sync_at, None);
+        assert!(!st.last_sync_failed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_and_rollback_handle_not_found_unreadable_and_restore() {
+        let dir = test_temp_dir("rollback");
+        let f = dir.join("cache.json");
+
+        // Missing file -> Ok(None)
+        assert_eq!(read_existing_file_snapshot(&f).unwrap(), None);
+
+        // Unreadable path (directory) -> Err, never silently mapped to None
+        assert!(read_existing_file_snapshot(&dir).is_err());
+
+        std::fs::write(&f, b"new-content").unwrap();
+        assert_eq!(
+            read_existing_file_snapshot(&f).unwrap().as_deref(),
+            Some(b"new-content".as_slice())
+        );
+        rollback_file(&f, None).unwrap();
+        assert!(!f.exists());
+        // Rolling back a nonexistent file to None is idempotent
+        rollback_file(&f, None).unwrap();
+
+        std::fs::write(&f, b"new-content").unwrap();
+        rollback_file(&f, Some(b"old-content")).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"old-content");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
