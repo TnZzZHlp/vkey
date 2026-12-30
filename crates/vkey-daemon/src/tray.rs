@@ -188,6 +188,7 @@ mod win_impl {
                 // Pump Win32 window messages so tray icon & context menu events are dispatched.
                 let mut msg = MSG::default();
                 loop {
+                    #[allow(unsafe_code)]
                     unsafe {
                         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                             if msg.message == WM_QUIT {

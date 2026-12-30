@@ -121,7 +121,7 @@ pub fn derive_master_key(
 pub fn derive_master_password_hash(master_key: &[u8; 32], password: &str) -> Zeroizing<String> {
     let mut hash = Zeroizing::new([0u8; 32]);
     let _ = pbkdf2::<Hmac<Sha256>>(master_key, password.as_bytes(), 1, &mut *hash);
-    Zeroizing::new(B64.encode(&*hash))
+    Zeroizing::new(B64.encode(*hash))
 }
 
 /// Stretches the 32-byte Master Key into a 64-byte symmetric key (enc + mac) using HKDF-Expand (SHA-256).

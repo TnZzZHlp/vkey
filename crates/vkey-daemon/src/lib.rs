@@ -68,7 +68,7 @@ fn encode_session_bundle_json(
 ) -> Result<Zeroizing<Vec<u8>>, vkey_win::WinError> {
     let raw_key = user_key.to_bytes();
     let bundle = DpapiSessionBundle {
-        user_key_b64: B64.encode(&*raw_key),
+        user_key_b64: B64.encode(*raw_key),
         access_token: access_token.to_string(),
         refresh_token: refresh_token
             .filter(|rt| !rt.trim().is_empty())
@@ -649,7 +649,7 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     // First-run onboarding: if not minimized and no email configured yet, open UI once.
     if !minimized && needs_onboarding {
-        let _ = tokio::task::spawn_blocking(spawn_ui_process);
+        drop(tokio::task::spawn_blocking(spawn_ui_process));
     }
 
     info!(%ctl_pipe, ssh_pipe = %pipe_name, "vkey-daemon started (no GPU)");
@@ -664,7 +664,7 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
             Some(cmd) = tray_rx.recv() => {
                 match cmd {
                     TrayCommand::OpenUi => {
-                        let _ = tokio::task::spawn_blocking(spawn_ui_process);
+                        drop(tokio::task::spawn_blocking(spawn_ui_process));
                     }
                     TrayCommand::LockNow => {
                         if let Err(err) = shared.lock_vault_manual("tray_lock") {
@@ -1283,10 +1283,10 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                 let mut cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
                 shared.lock_generation.fetch_add(1, Ordering::SeqCst);
                 vault.lock();
-                if shared.wrapped_key_path.exists() {
-                    if let Err(e) = std::fs::remove_file(&shared.wrapped_key_path) {
-                        errors.push(format!("删除 DPAPI 密钥失败: {e}"));
-                    }
+                if shared.wrapped_key_path.exists()
+                    && let Err(e) = std::fs::remove_file(&shared.wrapped_key_path)
+                {
+                    errors.push(format!("删除 DPAPI 密钥失败: {e}"));
                 }
                 if let Err(e) = remove_file_if_exists(&shared.vault_cache_path) {
                     errors.push(format!("删除本地缓存失败: {e}"));
@@ -1318,12 +1318,12 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
         RpcRequest::GetSettings => RpcResponse::Settings(shared.config_snapshot()),
 
         RpcRequest::UpdateSettings { mut config } => {
-            if let Ok(exe) = std::env::current_exe() {
-                if let Err(err) = set_launch_at_login(config.launch_at_login, &exe) {
-                    return RpcResponse::Error {
-                        message: format!("更新开机自启注册表失败: {err}"),
-                    };
-                }
+            if let Ok(exe) = std::env::current_exe()
+                && let Err(err) = set_launch_at_login(config.launch_at_login, &exe)
+            {
+                return RpcResponse::Error {
+                    message: format!("更新开机自启注册表失败: {err}"),
+                };
             }
 
             // Hold `(vault, config)` in the exact same lock order as `Login` and `UnlockWithHello`
@@ -1352,12 +1352,12 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
                             message: format!("切换账号前保存安全锁定标记失败: {err}"),
                         };
                     }
-                    if shared.wrapped_key_path.exists() {
-                        if let Err(err) = std::fs::remove_file(&shared.wrapped_key_path) {
-                            return RpcResponse::Error {
-                                message: format!("切换账号时清除旧 DPAPI 密钥失败: {err}"),
-                            };
-                        }
+                    if shared.wrapped_key_path.exists()
+                        && let Err(err) = std::fs::remove_file(&shared.wrapped_key_path)
+                    {
+                        return RpcResponse::Error {
+                            message: format!("切换账号时清除旧 DPAPI 密钥失败: {err}"),
+                        };
                     }
                     if let Err(err) = remove_file_if_exists(&shared.vault_cache_path) {
                         return RpcResponse::Error {

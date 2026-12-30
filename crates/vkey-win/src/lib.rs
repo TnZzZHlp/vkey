@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 pub mod hello;
 pub mod pipe;
 pub mod session;

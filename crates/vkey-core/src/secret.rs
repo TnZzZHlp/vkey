@@ -138,6 +138,7 @@ impl std::fmt::Debug for SshKeyEntry {
 
 /// Vault runtime state held exclusively inside `vkey-daemon`.
 #[derive(Default)]
+#[allow(clippy::large_enum_variant)]
 pub enum VaultState {
     #[default]
     Locked,
@@ -304,13 +305,12 @@ impl VaultState {
             keys,
             ..
         } = self
+            && *session_id == expected_session_id
         {
-            if *session_id == expected_session_id {
-                *folders = new_folders;
-                *items = new_items;
-                *keys = new_keys;
-                return true;
-            }
+            *folders = new_folders;
+            *items = new_items;
+            *keys = new_keys;
+            return true;
         }
         false
     }

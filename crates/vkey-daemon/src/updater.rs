@@ -295,13 +295,13 @@ pub async fn download_and_stage_update(
         .user_agent(format!("vkey/{CURRENT_VERSION}"))
         .build()?;
     let resp = client.get(&target.url).send().await?.error_for_status()?;
-    if let Some(len) = resp.content_length() {
-        if len != target.size || len > MAX_UPDATE_ARCHIVE_BYTES {
-            return Err(UpdaterError::SizeMismatch {
-                expected: target.size,
-                actual: len,
-            });
-        }
+    if let Some(len) = resp.content_length()
+        && (len != target.size || len > MAX_UPDATE_ARCHIVE_BYTES)
+    {
+        return Err(UpdaterError::SizeMismatch {
+            expected: target.size,
+            actual: len,
+        });
     }
     let bytes = resp.bytes().await?;
 
@@ -363,10 +363,10 @@ pub fn replace_current_executable(
     };
     let _ = seq_state.save(&VkeyConfig::update_state_path());
 
-    if launch_at_login {
-        if let Err(err) = set_launch_at_login(true, current_exe) {
-            warn!(%err, "failed to refresh HKCU Run key after update");
-        }
+    if launch_at_login
+        && let Err(err) = set_launch_at_login(true, current_exe)
+    {
+        warn!(%err, "failed to refresh HKCU Run key after update");
     }
     Ok(())
 }

@@ -175,6 +175,7 @@ pub enum IpcRequestEnvelope {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponseEnvelope {
     ChallengeResponse {
         server_nonce: String,
@@ -224,6 +225,7 @@ pub enum RpcRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum RpcResponse {
     Status(DaemonStatus),
     Keys(Vec<SshKeySummary>),

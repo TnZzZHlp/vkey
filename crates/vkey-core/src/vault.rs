@@ -209,17 +209,17 @@ pub fn compute_totp_at(secret_or_uri: &str, unix_secs: u64) -> Option<(String, u
                 match k.to_ascii_lowercase().as_str() {
                     "secret" => sec = Some(v),
                     "period" => {
-                        if let Ok(p) = v.parse::<u64>() {
-                            if p > 0 {
-                                period = p;
-                            }
+                        if let Ok(p) = v.parse::<u64>()
+                            && p > 0
+                        {
+                            period = p;
                         }
                     }
                     "digits" => {
-                        if let Ok(d) = v.parse::<u32>() {
-                            if (6..=8).contains(&d) {
-                                digits = d;
-                            }
+                        if let Ok(d) = v.parse::<u32>()
+                            && (6..=8).contains(&d)
+                        {
+                            digits = d;
                         }
                     }
                     "algorithm" => {

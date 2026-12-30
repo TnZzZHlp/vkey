@@ -15,17 +15,12 @@ pub enum ConfigError {
 }
 
 /// Configurable auto-lock timeout options matching the v1 specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", content = "minutes", rename_all = "snake_case")]
 pub enum LockTimeout {
     Minutes(u32),
+    #[default]
     Never,
-}
-
-impl Default for LockTimeout {
-    fn default() -> Self {
-        Self::Never
-    }
 }
 
 impl LockTimeout {

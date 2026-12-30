@@ -61,18 +61,14 @@ mod win_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_WTSSESSION_CHANGE => {
-                if wparam.0 as u32 == WTS_SESSION_LOCK {
-                    if let Some(cb) = CALLBACK.get() {
-                        cb(SystemEvent::SessionLock);
-                    }
+            WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_LOCK => {
+                if let Some(cb) = CALLBACK.get() {
+                    cb(SystemEvent::SessionLock);
                 }
             }
-            WM_POWERBROADCAST => {
-                if wparam.0 as u32 == PBT_APMSUSPEND {
-                    if let Some(cb) = CALLBACK.get() {
-                        cb(SystemEvent::Suspend);
-                    }
+            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => {
+                if let Some(cb) = CALLBACK.get() {
+                    cb(SystemEvent::Suspend);
                 }
             }
             _ => {}
