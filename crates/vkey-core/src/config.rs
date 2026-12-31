@@ -6,6 +6,16 @@ use uuid::Uuid;
 pub const DEFAULT_SERVER_URL: &str = "https://vault.bitwarden.com";
 pub const DEFAULT_SSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
+pub const DEFAULT_VAULT_SIDEBAR_WIDTH: f32 = 196.0;
+pub const MIN_VAULT_SIDEBAR_WIDTH: f32 = 150.0;
+pub const MAX_VAULT_SIDEBAR_WIDTH: f32 = 360.0;
+
+pub const DEFAULT_VAULT_LIST_WIDTH: f32 = 268.0;
+pub const MIN_VAULT_LIST_WIDTH: f32 = 200.0;
+pub const MAX_VAULT_LIST_WIDTH: f32 = 480.0;
+
+pub const MIN_VAULT_INSPECTOR_WIDTH: f32 = 320.0;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read config: {0}")]
@@ -162,6 +172,11 @@ impl VkeyConfig {
         Self::data_dir().join("update_state.json")
     }
 
+    /// UI-owned layout preferences (Vault three-column widths), never written by `vkey-daemon`.
+    pub fn ui_layout_path() -> PathBuf {
+        Self::data_dir().join("ui_layout.json")
+    }
+
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
@@ -209,5 +224,133 @@ mod tests {
         assert_eq!(loaded.effective_ssh_pipe_name(), r"\\.\pipe\vkey-ssh-agent");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_layout_prefs_roundtrip_and_sanitize() {
+        let dir = std::env::temp_dir().join(format!("vkey-layout-test-{}", Uuid::new_v4()));
+        let path = dir.join("ui_layout.json");
+
+        assert_eq!(
+            UiLayoutPrefs::load_or_default(&path).unwrap(),
+            UiLayoutPrefs::default()
+        );
+
+        let prefs = UiLayoutPrefs {
+            sidebar_width: 240.0,
+            list_width: 310.0,
+        };
+        prefs.save(&path).unwrap();
+        assert_eq!(UiLayoutPrefs::load_or_default(&path).unwrap(), prefs);
+
+        let raw = UiLayoutPrefs {
+            sidebar_width: f32::NAN,
+            list_width: 9999.0,
+        }
+        .sanitized();
+        assert_eq!(raw.sidebar_width, DEFAULT_VAULT_SIDEBAR_WIDTH);
+        assert_eq!(raw.list_width, MAX_VAULT_LIST_WIDTH);
+
+        // Consecutive overwrites keep the latest value without leaving stray temp files.
+        let prefs2 = UiLayoutPrefs {
+            sidebar_width: 215.0,
+            list_width: 295.0,
+        };
+        prefs2.save(&path).unwrap();
+        assert_eq!(UiLayoutPrefs::load_or_default(&path).unwrap(), prefs2);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        // Corrupt / truncated JSON returns a Json error instead of panicking.
+        std::fs::write(&path, "{ invalid json").unwrap();
+        assert!(matches!(
+            UiLayoutPrefs::load_or_default(&path),
+            Err(ConfigError::Json(_))
+        ));
+
+        // Reading a directory (non-NotFound I/O error) surfaces ConfigError::Io.
+        assert!(matches!(
+            UiLayoutPrefs::load_or_default(&dir),
+            Err(ConfigError::Io(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// UI-owned layout preferences stored in `%LOCALAPPDATA%\vkey\ui_layout.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiLayoutPrefs {
+    pub sidebar_width: f32,
+    pub list_width: f32,
+}
+
+impl Default for UiLayoutPrefs {
+    fn default() -> Self {
+        Self {
+            sidebar_width: DEFAULT_VAULT_SIDEBAR_WIDTH,
+            list_width: DEFAULT_VAULT_LIST_WIDTH,
+        }
+    }
+}
+
+impl UiLayoutPrefs {
+    pub fn sanitized(self) -> Self {
+        let sidebar_width = if self.sidebar_width.is_finite() {
+            self.sidebar_width
+                .clamp(MIN_VAULT_SIDEBAR_WIDTH, MAX_VAULT_SIDEBAR_WIDTH)
+        } else {
+            DEFAULT_VAULT_SIDEBAR_WIDTH
+        };
+        let list_width = if self.list_width.is_finite() {
+            self.list_width
+                .clamp(MIN_VAULT_LIST_WIDTH, MAX_VAULT_LIST_WIDTH)
+        } else {
+            DEFAULT_VAULT_LIST_WIDTH
+        };
+        Self {
+            sidebar_width,
+            list_width,
+        }
+    }
+
+    pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(ConfigError::Io(err)),
+        };
+        let prefs: Self = serde_json::from_str(&raw)?;
+        Ok(prefs.sanitized())
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        use std::io::Write;
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ui_layout.json");
+        let tmp = path.with_file_name(format!("{file_name}.{}.tmp", Uuid::new_v4()));
+        let serialized = serde_json::to_string_pretty(&self.sanitized())?;
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(serialized.as_bytes())?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(ConfigError::Io(err));
+        }
+        Ok(())
     }
 }

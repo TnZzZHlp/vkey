@@ -11,9 +11,11 @@ use crate::theme::{
     BODY_MD, BODY_SM, GUTTER_LG, GUTTER_MD, GUTTER_SM, GUTTER_XS, HEADLINE_LG, LABEL_LG, LABEL_SM,
     MONO_LG, MONO_MD, MONO_SM, Palette, R_DEFAULT, R_FULL, R_LG, R_MD, R_SM, TITLE_MD,
 };
-use crate::{Screen, UiState, VaultFilter};
+use crate::{
+    Screen, UiState, VAULT_DIVIDER_WIDTH, VAULT_SPLITTER_HIT_WIDTH, VaultFilter, VaultSplitter,
+};
 use rune::tok::motion;
-use rune::{El, Icon, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune::{Cursor, Drag, El, Icon, ScrollSpec, Tx, col, el, row, text, text_input};
 use vkey_core::{VaultItem, VaultItemKind, compute_totp_now};
 use vkey_ipc::AgentPipeStatus;
 use zeroize::Zeroizing;
@@ -798,11 +800,56 @@ fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
     body
 }
 
-pub fn view_vault(s: &UiState, p: &Palette) -> El {
+fn vault_splitter_handle(
+    splitter: VaultSplitter,
+    x: f32,
+    window_width: f32,
+    active: bool,
+    disabled: bool,
+    p: &Palette,
+) -> El {
+    let (key, label) = match splitter {
+        VaultSplitter::Left => ("vault-splitter-left", "调整左侧导航栏宽度"),
+        VaultSplitter::Right => ("vault-splitter-right", "调整凭据列表与详情栏宽度"),
+    };
+    let mut bar = el().w(2.0).h_full().radius(1.0);
+    if !disabled {
+        if active {
+            bar = bar.fill(p.primary);
+        } else {
+            bar = bar.hover_fill(p.primary.alpha(0.65));
+        }
+    }
+
+    let mut handle = el()
+        .key(key)
+        .label(label)
+        .absolute(x, 0.0)
+        .w(VAULT_SPLITTER_HIT_WIDTH)
+        .h_full()
+        .center()
+        .child(bar);
+
+    if disabled {
+        handle = handle.inert();
+    } else {
+        handle = handle
+            .hit()
+            .hover_group()
+            .cursor(Cursor::ResizeColumn)
+            .on_drag(move |st: &mut UiState, d: &mut Drag, tx: &mut Tx| {
+                st.handle_vault_splitter_drag(splitter, window_width, d, tx);
+            });
+    }
+    handle
+}
+
+pub fn view_vault(s: &UiState, p: &Palette, window_width: f32) -> El {
     let update_handoff = s.is_update_handoff_active();
     let any_busy = s.busy_label.is_some() || update_handoff;
     let daemon_disconnected = s.status.is_none();
     let rpc_disabled = any_busy || daemon_disconnected;
+    let (sidebar_w, list_w) = s.effective_vault_column_widths(window_width);
 
     // 1. Global Desktop Toolbar
     let brand = row()
@@ -917,7 +964,7 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
 
     let mut sidebar = col()
         .key("vault-sidebar")
-        .w(196.0)
+        .w(sidebar_w)
         .h_full()
         .min_h(0.0)
         .scroll(ScrollSpec::default())
@@ -1179,7 +1226,7 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
 
     let mid_col = col()
         .key("vault-mid-col")
-        .w(268.0)
+        .w(list_w)
         .h_full()
         .min_h(0.0)
         .fill(p.surface_container_lowest)
@@ -1187,8 +1234,8 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
         .child(divider_h(p))
         .child(list_items);
 
-    // 4. Right Column: Instant Inspector
-    let right_col = match s.selected_item() {
+    // 4. Right Column: Instant Inspector (wrapped in a stable key for layout assertions)
+    let right_content = match s.selected_item() {
         Some(item) => view_inspector(s, item, p),
         None => col()
             .key("inspector-empty")
@@ -1204,6 +1251,26 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
                     .color(p.on_surface_variant),
             ),
     };
+    let right_col = col()
+        .key("vault-right-col")
+        .min_w(0.0)
+        .min_h(0.0)
+        .grow(1.0)
+        .h_full()
+        .child(right_content);
+
+    let left_splitter_x = (sidebar_w + (VAULT_DIVIDER_WIDTH - VAULT_SPLITTER_HIT_WIDTH) * 0.5).max(0.0);
+    let right_splitter_x = (sidebar_w
+        + VAULT_DIVIDER_WIDTH
+        + list_w
+        + (VAULT_DIVIDER_WIDTH - VAULT_SPLITTER_HIT_WIDTH) * 0.5)
+        .max(0.0);
+    let left_dragging = s
+        .active_splitter_drag
+        .is_some_and(|d| d.splitter == VaultSplitter::Left);
+    let right_dragging = s
+        .active_splitter_drag
+        .is_some_and(|d| d.splitter == VaultSplitter::Right);
 
     let workbench = row()
         .key("vault-workbench")
@@ -1214,7 +1281,23 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
         .child(divider_v_full(p))
         .child(mid_col)
         .child(divider_v_full(p))
-        .child(right_col);
+        .child(right_col)
+        .child(vault_splitter_handle(
+            VaultSplitter::Left,
+            left_splitter_x,
+            window_width,
+            left_dragging,
+            update_handoff,
+            p,
+        ))
+        .child(vault_splitter_handle(
+            VaultSplitter::Right,
+            right_splitter_x,
+            window_width,
+            right_dragging,
+            update_handoff,
+            p,
+        ));
 
     let mut root = col()
         .key("screen-vault")

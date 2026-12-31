@@ -9,11 +9,16 @@ mod screen_unlock;
 mod screen_vault;
 mod theme;
 
-use rune::{AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker};
+use rune::{AppSpec, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, TextEdit, Tx, Waker};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use theme::Palette;
-use vkey_core::{VaultFolder, VaultItem, VaultItemKind, VaultItemSummary, VkeyConfig};
+use vkey_core::config::{
+    DEFAULT_VAULT_LIST_WIDTH, DEFAULT_VAULT_SIDEBAR_WIDTH, MAX_VAULT_LIST_WIDTH,
+    MAX_VAULT_SIDEBAR_WIDTH, MIN_VAULT_INSPECTOR_WIDTH, MIN_VAULT_LIST_WIDTH,
+    MIN_VAULT_SIDEBAR_WIDTH,
+};
+use vkey_core::{UiLayoutPrefs, VaultFolder, VaultItem, VaultItemKind, VaultItemSummary, VkeyConfig};
 use vkey_ipc::{DaemonStatus, RpcRequest, RpcResponse, SecretString, control_pipe_name, send_ctl_request};
 use vkey_win::pipe::current_user_sid;
 use zeroize::Zeroizing;
@@ -21,6 +26,80 @@ use zeroize::Zeroizing;
 const COPY_TOAST_TTL: Duration = Duration::from_secs(3);
 pub(crate) const UI_VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/vkey-icon.png");
+pub(crate) const VAULT_DIVIDER_WIDTH: f32 = 1.0;
+pub(crate) const VAULT_SPLITTER_HIT_WIDTH: f32 = 8.0;
+/// Matches Rune's 4 pt click-run slop so 1-3 px hand jitter during the first click of a
+/// double-click never starts a drag or mutates adjacent columns.
+pub(crate) const VAULT_SPLITTER_DRAG_THRESHOLD: f32 = 4.0;
+
+fn window_width_changed(current: f32, started: f32) -> bool {
+    current.is_finite()
+        && current > 0.0
+        && started.is_finite()
+        && started > 0.0
+        && ((current - started).abs() >= 1.0
+            || (vault_fixed_budget(current) - vault_fixed_budget(started)).abs() >= 0.5)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VaultSplitter {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SplitterDragState {
+    pub(crate) splitter: VaultSplitter,
+    pub(crate) start_sidebar_width: f32,
+    pub(crate) start_list_width: f32,
+    pub(crate) preview_sidebar_width: f32,
+    pub(crate) preview_list_width: f32,
+    pub(crate) list_cascaded: bool,
+    pub(crate) moved_horizontally: bool,
+    pub(crate) window_width: f32,
+}
+
+pub(crate) fn vault_fixed_budget(window_width: f32) -> f32 {
+    let avail = (window_width - 2.0 * VAULT_DIVIDER_WIDTH).floor().max(0.0);
+    (avail - MIN_VAULT_INSPECTOR_WIDTH).floor().max(0.0)
+}
+
+pub(crate) fn resolve_vault_column_widths(
+    window_width: f32,
+    desired_sidebar: f32,
+    desired_list: f32,
+) -> (f32, f32) {
+    let mut sidebar = if desired_sidebar.is_finite() {
+        desired_sidebar
+            .clamp(MIN_VAULT_SIDEBAR_WIDTH, MAX_VAULT_SIDEBAR_WIDTH)
+            .round()
+    } else {
+        DEFAULT_VAULT_SIDEBAR_WIDTH
+    };
+    let mut list = if desired_list.is_finite() {
+        desired_list
+            .clamp(MIN_VAULT_LIST_WIDTH, MAX_VAULT_LIST_WIDTH)
+            .round()
+    } else {
+        DEFAULT_VAULT_LIST_WIDTH
+    };
+    if !window_width.is_finite() || window_width <= 0.0 {
+        return (sidebar, list);
+    }
+    let max_fixed = vault_fixed_budget(window_width);
+    let total_fixed = sidebar + list;
+    if total_fixed > max_fixed {
+        let mut excess = total_fixed - max_fixed;
+        let list_shrink = (list - MIN_VAULT_LIST_WIDTH).max(0.0).min(excess);
+        list -= list_shrink;
+        excess -= list_shrink;
+        if excess > 0.0 {
+            let sidebar_shrink = (sidebar - MIN_VAULT_SIDEBAR_WIDTH).max(0.0).min(excess);
+            sidebar -= sidebar_shrink;
+        }
+    }
+    (sidebar, list)
+}
 
 pub(crate) fn format_version_mismatch_banner(daemon_version: &str) -> String {
     format!(
@@ -205,6 +284,11 @@ pub struct UiState {
     pub(crate) detail_password_revealed: bool,
     pub(crate) copy_toast: Option<(String, Instant)>,
     pub(crate) last_totp_tick: u64,
+    pub(crate) ui_layout_path: Option<std::path::PathBuf>,
+    pub(crate) sidebar_width: f32,
+    pub(crate) list_width: f32,
+    pub(crate) active_splitter_drag: Option<SplitterDragState>,
+    pub(crate) pending_cursor_clear: bool,
 
     pub(crate) config: VkeyConfig,
     /// Confirmed server URL used for login (never mutated by an unconfirmed draft).
@@ -269,6 +353,14 @@ impl Default for UiState {
     fn default() -> Self {
         let ctl_pipe = current_user_sid().ok().map(|sid| control_pipe_name(&sid));
         let (rpc_tx, rpc_rx) = mpsc::channel();
+        let ui_layout_path = VkeyConfig::ui_layout_path();
+        let layout_prefs = match UiLayoutPrefs::load_or_default(&ui_layout_path) {
+            Ok(prefs) => prefs,
+            Err(err) => {
+                tracing::warn!(%err, path = %ui_layout_path.display(), "failed to load ui_layout.json, using defaults");
+                UiLayoutPrefs::default()
+            }
+        };
         let mut s = Self {
             ctl_pipe,
             ipc_token_path: VkeyConfig::ipc_token_path(),
@@ -286,6 +378,11 @@ impl Default for UiState {
             detail_password_revealed: false,
             copy_toast: None,
             last_totp_tick: 0,
+            ui_layout_path: Some(ui_layout_path),
+            sidebar_width: layout_prefs.sidebar_width,
+            list_width: layout_prefs.list_width,
+            active_splitter_drag: None,
+            pending_cursor_clear: false,
             config: VkeyConfig::default(),
             server_url: vkey_core::config::DEFAULT_SERVER_URL.to_string(),
             custom_server_draft: single_line_edit("", false),
@@ -459,8 +556,183 @@ impl UiState {
             if self.screen == Screen::Vault && target != Screen::Vault {
                 self.detail_password_revealed = false;
                 self.copy_toast = None;
+                self.cancel_vault_splitter_drag();
             }
             self.screen = target;
+        }
+    }
+
+    /// Cancels any active column-splitter drag without committing or persisting preview widths,
+    /// and schedules an explicit cursor reset on the next watchdog tick if no `Tx` is available.
+    pub(crate) fn cancel_vault_splitter_drag(&mut self) {
+        if self.active_splitter_drag.take().is_some() {
+            self.pending_cursor_clear = true;
+        }
+    }
+
+    /// Returns the effective `(sidebar_width, list_width)` to render at `window_width`,
+    /// using the live drag preview when a splitter drag is active without mutating persisted preferences.
+    pub(crate) fn effective_vault_column_widths(&self, window_width: f32) -> (f32, f32) {
+        let (desired_sidebar, desired_list) = match self.active_splitter_drag {
+            Some(drag) => (drag.preview_sidebar_width, drag.preview_list_width),
+            None => (self.sidebar_width, self.list_width),
+        };
+        resolve_vault_column_widths(window_width, desired_sidebar, desired_list)
+    }
+
+    pub(crate) fn persist_ui_layout(&self) {
+        let Some(path) = &self.ui_layout_path else {
+            return;
+        };
+        let prefs = UiLayoutPrefs {
+            sidebar_width: self.sidebar_width,
+            list_width: self.list_width,
+        }
+        .sanitized();
+        if let Err(err) = prefs.save(path) {
+            tracing::warn!(%err, path = %path.display(), "failed to save ui_layout.json");
+        }
+    }
+
+    pub(crate) fn handle_vault_splitter_drag(
+        &mut self,
+        splitter: VaultSplitter,
+        window_width: f32,
+        d: &mut Drag,
+        tx: &mut Tx,
+    ) {
+        match d.phase {
+            Phase::Down => {
+                if self.is_update_handoff_active() {
+                    self.cancel_vault_splitter_drag();
+                    self.pending_cursor_clear = false;
+                    tx.set_cursor(None);
+                    return;
+                }
+                let (eff_sidebar, eff_list) = resolve_vault_column_widths(
+                    window_width,
+                    self.sidebar_width,
+                    self.list_width,
+                );
+                self.active_splitter_drag = Some(SplitterDragState {
+                    splitter,
+                    start_sidebar_width: eff_sidebar,
+                    start_list_width: eff_list,
+                    preview_sidebar_width: eff_sidebar,
+                    preview_list_width: eff_list,
+                    list_cascaded: false,
+                    moved_horizontally: false,
+                    window_width,
+                });
+                self.pending_cursor_clear = false;
+                tx.set_cursor(Some(Cursor::ResizeColumn));
+            }
+            Phase::Move => {
+                if self.is_update_handoff_active() {
+                    self.cancel_vault_splitter_drag();
+                    self.pending_cursor_clear = false;
+                    tx.set_cursor(None);
+                    tx.cancel_pointer();
+                    return;
+                }
+                let Some(mut drag) = self.active_splitter_drag else {
+                    return;
+                };
+                // If the window resized mid-drag, abort cleanly instead of mixing baselines.
+                if window_width_changed(window_width, drag.window_width) {
+                    self.cancel_vault_splitter_drag();
+                    self.pending_cursor_clear = false;
+                    tx.set_cursor(None);
+                    tx.cancel_pointer();
+                    return;
+                }
+                if !d.dx.is_finite() {
+                    return;
+                }
+                if !drag.moved_horizontally && d.dx.abs() < VAULT_SPLITTER_DRAG_THRESHOLD {
+                    return;
+                }
+                drag.moved_horizontally = true;
+                let max_fixed = vault_fixed_budget(drag.window_width);
+                match drag.splitter {
+                    VaultSplitter::Left => {
+                        let max_sidebar = (max_fixed - MIN_VAULT_LIST_WIDTH)
+                            .clamp(MIN_VAULT_SIDEBAR_WIDTH, MAX_VAULT_SIDEBAR_WIDTH)
+                            .floor();
+                        let next_sidebar = (drag.start_sidebar_width + d.dx)
+                            .clamp(MIN_VAULT_SIDEBAR_WIDTH, max_sidebar)
+                            .round();
+                        // Compute preview list width from persisted `self.list_width` so releasing
+                        // on a narrow window never causes a layout jump when wide-screen prefs
+                        // remain preserved.
+                        let (_, preview_list) = resolve_vault_column_widths(
+                            drag.window_width,
+                            next_sidebar,
+                            self.list_width,
+                        );
+                        let cascaded = preview_list < drag.start_list_width;
+                        drag.preview_sidebar_width = next_sidebar;
+                        drag.preview_list_width = preview_list;
+                        drag.list_cascaded = cascaded;
+                    }
+                    VaultSplitter::Right => {
+                        let max_list = (max_fixed - drag.start_sidebar_width)
+                            .clamp(MIN_VAULT_LIST_WIDTH, MAX_VAULT_LIST_WIDTH)
+                            .floor();
+                        let next_list = (drag.start_list_width + d.dx)
+                            .clamp(MIN_VAULT_LIST_WIDTH, max_list)
+                            .round();
+                        drag.preview_sidebar_width = drag.start_sidebar_width;
+                        drag.preview_list_width = next_list;
+                        drag.list_cascaded = false;
+                    }
+                }
+                self.active_splitter_drag = Some(drag);
+            }
+            Phase::Up => {
+                self.pending_cursor_clear = false;
+                tx.set_cursor(None);
+                let Some(drag) = self.active_splitter_drag.take() else {
+                    return;
+                };
+                if d.cancelled()
+                    || self.is_update_handoff_active()
+                    || window_width_changed(window_width, drag.window_width)
+                {
+                    return;
+                }
+                let prev = (self.sidebar_width, self.list_width);
+                if d.clicks >= 2 && d.dx.abs() < 4.0 {
+                    match drag.splitter {
+                        VaultSplitter::Left => self.sidebar_width = DEFAULT_VAULT_SIDEBAR_WIDTH,
+                        VaultSplitter::Right => self.list_width = DEFAULT_VAULT_LIST_WIDTH,
+                    }
+                } else if drag.moved_horizontally {
+                    match drag.splitter {
+                        VaultSplitter::Left => {
+                            if (drag.preview_sidebar_width - drag.start_sidebar_width).abs() >= 0.5
+                            {
+                                self.sidebar_width = drag.preview_sidebar_width;
+                            }
+                            if drag.list_cascaded
+                                && (drag.preview_list_width - drag.start_list_width).abs() >= 0.5
+                            {
+                                self.list_width = drag.preview_list_width;
+                            }
+                        }
+                        VaultSplitter::Right => {
+                            if (drag.preview_list_width - drag.start_list_width).abs() >= 0.5 {
+                                self.list_width = drag.preview_list_width;
+                            }
+                        }
+                    }
+                }
+                if (self.sidebar_width - prev.0).abs() >= 0.5
+                    || (self.list_width - prev.1).abs() >= 0.5
+                {
+                    self.persist_ui_layout();
+                }
+            }
         }
     }
 
@@ -1421,6 +1693,7 @@ impl UiState {
         self.selected_detail = None;
         self.detail_password_revealed = false;
         self.copy_toast = None;
+        self.cancel_vault_splitter_drag();
         self.clear_sensitive_inputs();
         self.spawn_async_rpc(
             "正在下载并验签更新…",
@@ -1434,7 +1707,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let p = Palette::resolve(s.config.theme_mode, cx.system_dark());
     match s.screen {
         Screen::Unlock => screen_unlock::view_unlock(s, &p),
-        Screen::Vault => screen_vault::view_vault(s, &p),
+        Screen::Vault => screen_vault::view_vault(s, &p, cx.window_width()),
         Screen::Settings => screen_settings::view_settings(s, &p),
     }
 }
@@ -1486,7 +1759,13 @@ pub(crate) fn format_last_sync(last_sync_at: u64, now_secs: u64) -> String {
 }
 
 pub(crate) fn poll_session_watchdog(s: &mut UiState, _now: f64, tx: &mut Tx) -> bool {
-    let dirty = poll_session_watchdog_at(s, current_unix_secs());
+    let mut dirty = poll_session_watchdog_at(s, current_unix_secs());
+    if s.pending_cursor_clear {
+        s.pending_cursor_clear = false;
+        tx.set_cursor(None);
+        tx.cancel_pointer();
+        dirty = true;
+    }
     if s.pending_quit {
         tx.quit();
     }
@@ -1616,6 +1895,13 @@ pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> 
             }
             Screen::Vault => {
                 if s.is_update_handoff_active() {
+                    return true;
+                }
+                if s.active_splitter_drag.is_some() {
+                    s.cancel_vault_splitter_drag();
+                    s.pending_cursor_clear = false;
+                    tx.set_cursor(None);
+                    tx.cancel_pointer();
                     return true;
                 }
                 if !s.search_input.text.is_empty() {
@@ -1748,6 +2034,11 @@ mod tests {
             detail_password_revealed: false,
             copy_toast: None,
             last_totp_tick: 0,
+            ui_layout_path: None,
+            sidebar_width: DEFAULT_VAULT_SIDEBAR_WIDTH,
+            list_width: DEFAULT_VAULT_LIST_WIDTH,
+            active_splitter_drag: None,
+            pending_cursor_clear: false,
             config: VkeyConfig::default(),
             server_url: vkey_core::config::DEFAULT_SERVER_URL.to_string(),
             custom_server_draft: single_line_edit("", false),
@@ -4354,5 +4645,622 @@ mod tests {
     fn app_icon_png_asset_decodes_in_rune() {
         assert!(APP_ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(rune::set_app_icon(APP_ICON_PNG).is_ok());
+    }
+
+    fn settle_vault_layout(rt: &mut Runtime<UiState>) {
+        let mut prev: Option<([f32; 4], [f32; 4], [f32; 4])> = None;
+        for _ in 0..180 {
+            rt.frame(1.0 / 60.0);
+            let cur = (
+                rt.presented("vault-sidebar").unwrap().0,
+                rt.presented("vault-mid-col").unwrap().0,
+                rt.presented("vault-right-col").unwrap().0,
+            );
+            if let Some(p) = prev {
+                let same = [p.0, p.1, p.2]
+                    .iter()
+                    .zip([cur.0, cur.1, cur.2].iter())
+                    .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.05));
+                if same {
+                    return;
+                }
+            }
+            prev = Some(cur);
+        }
+        panic!("vault layout did not settle within 180 frames");
+    }
+
+    #[test]
+    fn vault_column_widths_clamping_fractional_budget_and_runtime_window_resize() {
+        assert_eq!(
+            resolve_vault_column_widths(1040.0, DEFAULT_VAULT_SIDEBAR_WIDTH, DEFAULT_VAULT_LIST_WIDTH),
+            (196.0, 268.0)
+        );
+        assert_eq!(
+            resolve_vault_column_widths(1040.0, f32::NAN, f32::INFINITY),
+            (196.0, 268.0)
+        );
+        // Fractional desired widths and fractional window widths must never violate MIN_VAULT_INSPECTOR_WIDTH.
+        for win_w in [900.0_f32, 900.4, 900.9, 1040.3] {
+            let (s, l) = resolve_vault_column_widths(win_w, 300.5, 277.5);
+            assert!(
+                win_w - 2.0 * VAULT_DIVIDER_WIDTH - s - l >= MIN_VAULT_INSPECTOR_WIDTH,
+                "win_w={win_w} s={s} l={l}"
+            );
+        }
+        // At 900px min window width, avail = 898px, max_fixed = 578px so inspector >= 320px.
+        let (s, l) = resolve_vault_column_widths(900.0, MAX_VAULT_SIDEBAR_WIDTH, MAX_VAULT_LIST_WIDTH);
+        assert_eq!(s, 360.0);
+        assert_eq!(l, 218.0);
+        assert!(900.0 - 2.0 - s - l >= MIN_VAULT_INSPECTOR_WIDTH);
+
+        // Real Runtime viewport shrink & restore preserves user's wide-screen preferences.
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut st = sample_state(Screen::Vault);
+        st.sidebar_width = MAX_VAULT_SIDEBAR_WIDTH;
+        st.list_width = MAX_VAULT_LIST_WIDTH;
+        let mut rt = Runtime::new(st, view, (1400.0, 720.0), env);
+        settle_vault_layout(&mut rt);
+        assert!((rt.presented("vault-sidebar").unwrap().0[2] - 360.0).abs() <= 0.5);
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - 480.0).abs() <= 0.5);
+
+        rt.set_viewport((900.0, 580.0), 1.0);
+        settle_vault_layout(&mut rt);
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - 218.0).abs() <= 0.5);
+        assert!(rt.presented("vault-right-col").unwrap().0[2] >= MIN_VAULT_INSPECTOR_WIDTH - 0.5);
+        assert_eq!(rt.state.list_width, MAX_VAULT_LIST_WIDTH);
+
+        rt.set_viewport((1400.0, 720.0), 1.0);
+        settle_vault_layout(&mut rt);
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - 480.0).abs() <= 0.5);
+    }
+
+    #[test]
+    fn vault_drag_left_and_right_splitters_resizes_all_three_columns_and_aligns_hit_areas() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(sample_state(Screen::Vault), view, (1040.0, 680.0), env);
+        rt.frame(0.0);
+
+        // Verify splitter hit-area centers align with the actual 1px divider centers.
+        let sb_r = rt.presented("vault-sidebar").unwrap().0;
+        let mid_r = rt.presented("vault-mid-col").unwrap().0;
+        let left_r = rt.presented("vault-splitter-left").unwrap().0;
+        let right_r = rt.presented("vault-splitter-right").unwrap().0;
+        let expected_left_center = sb_r[0] + sb_r[2] + VAULT_DIVIDER_WIDTH * 0.5;
+        let expected_right_center = mid_r[0] + mid_r[2] + VAULT_DIVIDER_WIDTH * 0.5;
+        assert!(((left_r[0] + left_r[2] * 0.5) - expected_left_center).abs() <= 0.5);
+        assert!(((right_r[0] + right_r[2] * 0.5) - expected_right_center).abs() <= 0.5);
+
+        let lx = expected_left_center;
+        let ly = sb_r[1] + sb_r[3] * 0.5;
+
+        // Hover at the true column boundary shows column-resize cursor.
+        rt.pointer_move(lx, ly);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::ResizeColumn);
+
+        // Drag left splitter +64px right.
+        rt.pointer_down(lx, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx + 64.0, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(lx + 64.0, ly);
+        rt.frame(1.0 / 60.0);
+
+        assert!((rt.state.sidebar_width - 260.0).abs() <= 1.0);
+        assert!((rt.state.list_width - 268.0).abs() <= 1.0);
+        let sidebar_w = rt.presented("vault-sidebar").unwrap().0[2];
+        let mid_w = rt.presented("vault-mid-col").unwrap().0[2];
+        let right_w = rt.presented("vault-right-col").unwrap().0[2];
+        assert!((sidebar_w - 260.0).abs() <= 1.0);
+        assert!((mid_w - 268.0).abs() <= 1.0);
+        assert!((right_w - (1040.0 - 2.0 - sidebar_w - mid_w)).abs() <= 1.0);
+
+        // Drag right splitter +90px right to widen middle list and narrow inspector.
+        let mid_r2 = rt.presented("vault-mid-col").unwrap().0;
+        let rx = mid_r2[0] + mid_r2[2] + VAULT_DIVIDER_WIDTH * 0.5;
+        let ry = mid_r2[1] + mid_r2[3] * 0.5;
+        rt.pointer_move(rx, ry);
+        rt.pointer_down(rx, ry);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(rx + 90.0, ry);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(rx + 90.0, ry);
+        rt.frame(1.0 / 60.0);
+
+        assert!((rt.state.list_width - 358.0).abs() <= 1.0);
+        assert!(rt.presented("vault-right-col").unwrap().0[2] >= MIN_VAULT_INSPECTOR_WIDTH - 0.5);
+
+        // Drag right splitter far right (+500px) and verify inspector never shrinks below MIN_VAULT_INSPECTOR_WIDTH.
+        let mid_r3 = rt.presented("vault-mid-col").unwrap().0;
+        let rx2 = mid_r3[0] + mid_r3[2] + VAULT_DIVIDER_WIDTH * 0.5;
+        rt.pointer_move(rx2, ry);
+        rt.pointer_down(rx2, ry);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(rx2 + 500.0, ry);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(rx2 + 500.0, ry);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.presented("vault-right-col").unwrap().0[2] >= MIN_VAULT_INSPECTOR_WIDTH - 0.5);
+        // Move cursor onto normal area and ensure ResizeColumn cursor is released.
+        rt.pointer_move(20.0, 20.0);
+        rt.frame(1.0 / 60.0);
+        assert_ne!(rt.cursor(), Cursor::ResizeColumn);
+    }
+
+    #[test]
+    fn vault_splitter_double_click_resets_default_width_handles_jitter_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "vkey-ui-dblclick-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout_path = dir.join("ui_layout.json");
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut st = sample_state(Screen::Vault);
+        st.ui_layout_path = Some(layout_path.clone());
+        // Already at default: double-clicking must NOT create ui_layout.json.
+        let mut rt = Runtime::new(st, view, (900.0, 580.0), env);
+        rt.frame(0.0);
+        let left_r = rt.presented("vault-splitter-left").unwrap().0;
+        let (lx, ly) = (left_r[0] + left_r[2] * 0.5, left_r[1] + left_r[3] * 0.5);
+        rt.pointer_move(lx, ly);
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.05);
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.05);
+        assert!(!layout_path.exists());
+
+        // Now set tight widths where +2px on left would cascade into middle, and double-click
+        // with 2px jitter on BOTH the first click and second click.
+        rt.update(|st, _| {
+            st.sidebar_width = 300.0;
+            st.list_width = 278.0;
+        });
+        settle_vault_layout(&mut rt);
+
+        let left_r2 = rt.presented("vault-splitter-left").unwrap().0;
+        let (lx2, ly2) = (left_r2[0] + left_r2[2] * 0.5, left_r2[1] + left_r2[3] * 0.5);
+        rt.pointer_move(lx2, ly2);
+        rt.pointer_down(lx2, ly2);
+        rt.pointer_move(lx2 + 2.0, ly2);
+        rt.pointer_up(lx2 + 2.0, ly2);
+        rt.frame(0.05);
+        // First click jitter within 4px slop must not commit or cascade into list_width.
+        assert_eq!(rt.state.sidebar_width, 300.0);
+        assert_eq!(rt.state.list_width, 278.0);
+        assert!(!layout_path.exists());
+
+        rt.pointer_down(lx2 + 2.0, ly2);
+        rt.pointer_move(lx2 + 3.0, ly2);
+        rt.pointer_up(lx2 + 3.0, ly2);
+        rt.frame(0.05);
+        assert_eq!(rt.state.sidebar_width, DEFAULT_VAULT_SIDEBAR_WIDTH);
+        assert_eq!(rt.state.list_width, 278.0, "jitter during double-click must not mutate list_width");
+
+        settle_vault_layout(&mut rt);
+
+        let right_r = rt.presented("vault-splitter-right").unwrap().0;
+        let (rx, ry) = (right_r[0] + right_r[2] * 0.5, right_r[1] + right_r[3] * 0.5);
+        rt.pointer_move(rx, ry);
+        rt.frame(0.01);
+        assert_eq!(rt.cursor(), Cursor::ResizeColumn);
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.10);
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.10);
+        assert_eq!(rt.state.list_width, DEFAULT_VAULT_LIST_WIDTH);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_splitter_escape_cancels_cascade_drag_restores_both_columns_and_cursor() {
+        let dir = std::env::temp_dir().join(format!(
+            "vkey-ui-esc-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout_path = dir.join("ui_layout.json");
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut st = sample_state(Screen::Vault);
+        st.ui_layout_path = Some(layout_path.clone());
+        st.sidebar_width = 300.0;
+        st.list_width = 278.0;
+        st.search_input = single_line_edit("github", false);
+        let mut rt = Runtime::new(st, view, (900.0, 580.0), env);
+        rt.frame(0.0);
+
+        // Drag left splitter +40px right, which cascades and shrinks list_width preview from 278 -> 238.
+        let left_r = rt.presented("vault-splitter-left").unwrap().0;
+        let (lx, ly) = (left_r[0] + left_r[2] * 0.5, left_r[1] + left_r[3] * 0.5);
+        rt.pointer_move(lx, ly);
+        rt.pointer_down(lx, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx + 40.0, ly);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.presented("vault-sidebar").unwrap().0[2] - 340.0).abs() <= 1.0);
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - 238.0).abs() <= 1.0);
+        // Persisted prefs remain untouched during active drag.
+        assert_eq!(rt.state.sidebar_width, 300.0);
+        assert_eq!(rt.state.list_width, 278.0);
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar_width, 300.0);
+        assert_eq!(rt.state.list_width, 278.0);
+        assert!(rt.state.active_splitter_drag.is_none());
+        assert_eq!(rt.state.search_input.text, "github");
+        assert!(!layout_path.exists());
+
+        // Subsequent mouse moves/up after cancel must not mutate widths, and cursor must release
+        // immediately BEFORE pointer_up.
+        rt.pointer_move(20.0, 20.0);
+        rt.frame(1.0 / 60.0);
+        assert_ne!(rt.cursor(), Cursor::ResizeColumn);
+        rt.pointer_up(20.0, 20.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar_width, 300.0);
+        assert_eq!(rt.state.list_width, 278.0);
+        assert_ne!(rt.cursor(), Cursor::ResizeColumn);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_splitter_narrow_screen_preserves_widescreen_prefs_on_noop_and_non_cascade_drag() {
+        let dir = std::env::temp_dir().join(format!(
+            "vkey-ui-narrow-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout_path = dir.join("ui_layout.json");
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut st = sample_state(Screen::Vault);
+        st.ui_layout_path = Some(layout_path.clone());
+        st.sidebar_width = 360.0;
+        st.list_width = 480.0;
+        let mut rt = Runtime::new(st, view, (900.0, 580.0), env);
+        rt.frame(0.0);
+
+        // 1. Vertical-only Move on right splitter must NOT overwrite list_width (480) or write disk.
+        let right_r = rt.presented("vault-splitter-right").unwrap().0;
+        let (rx, ry) = (right_r[0] + right_r[2] * 0.5, right_r[1] + right_r[3] * 0.5);
+        rt.pointer_move(rx, ry);
+        rt.pointer_down(rx, ry);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(rx, ry + 30.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(rx, ry + 30.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar_width, 360.0);
+        assert_eq!(rt.state.list_width, 480.0);
+        assert!(!layout_path.exists());
+
+        // 2. Dragging left splitter away and back to origin must NOT write disk or alter prefs.
+        let left_r = rt.presented("vault-splitter-left").unwrap().0;
+        let (lx, ly) = (left_r[0] + left_r[2] * 0.5, left_r[1] + left_r[3] * 0.5);
+        rt.pointer_move(lx, ly);
+        rt.pointer_down(lx, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx - 40.0, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(lx, ly);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.sidebar_width, 360.0);
+        assert_eq!(rt.state.list_width, 480.0);
+        assert!(!layout_path.exists());
+
+        // 3. Shrinking left splitter by 20px does NOT cascade into list, so list_width stays 480,
+        // AND preview layout before release matches committed layout after release with zero jump!
+        rt.pointer_move(lx, ly);
+        rt.pointer_down(lx, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx - 20.0, ly);
+        rt.frame(1.0 / 60.0);
+        let preview_sb_w = rt.presented("vault-sidebar").unwrap().0[2];
+        let preview_mid_w = rt.presented("vault-mid-col").unwrap().0[2];
+        let preview_right_w = rt.presented("vault-right-col").unwrap().0[2];
+        assert!((preview_sb_w - 340.0).abs() <= 0.5);
+        assert!((preview_mid_w - 238.0).abs() <= 0.5);
+        assert!((preview_right_w - 320.0).abs() <= 0.5);
+
+        rt.pointer_up(lx - 20.0, ly);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.presented("vault-sidebar").unwrap().0[2] - preview_sb_w).abs() <= 0.5);
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - preview_mid_w).abs() <= 0.5);
+        assert!((rt.presented("vault-right-col").unwrap().0[2] - preview_right_w).abs() <= 0.5);
+        assert_eq!(rt.state.sidebar_width, 340.0);
+        assert_eq!(rt.state.list_width, 480.0);
+        let saved = UiLayoutPrefs::load_or_default(&layout_path).unwrap();
+        assert_eq!(saved.sidebar_width, 340.0);
+        assert_eq!(saved.list_width, 480.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_splitter_drag_cancels_cleanly_on_navigation_lock_update_and_window_resize() {
+        let dir = std::env::temp_dir().join(format!(
+            "vkey-ui-cancel-paths-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout_path = dir.join("ui_layout.json");
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut st = sample_state(Screen::Vault);
+        st.ui_layout_path = Some(layout_path.clone());
+        let mut rt = Runtime::new(st, view, (1040.0, 680.0), env);
+        rt.frame(0.0);
+
+        // 1. Mid-drag screen navigation rolls back preview, clears drag state, and watchdog clears cursor
+        // WITHOUT any pointer_up ever being dispatched.
+        let left_r = rt.presented("vault-splitter-left").unwrap().0;
+        let (lx, ly) = (left_r[0] + left_r[2] * 0.5, left_r[1] + left_r[3] * 0.5);
+        rt.pointer_move(lx, ly);
+        rt.pointer_down(lx, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx + 70.0, ly);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.active_splitter_drag.is_some());
+        rt.update(|st, _| st.navigate_to(Screen::Settings));
+        assert!(rt.state.active_splitter_drag.is_none());
+        assert!(rt.state.pending_cursor_clear);
+        assert_eq!(rt.state.sidebar_width, DEFAULT_VAULT_SIDEBAR_WIDTH);
+        assert!(!layout_path.exists());
+        // Run watchdog against the real Runtime Tx without sending pointer_up:
+        // pending_cursor_clear must be consumed and rt.cursor() must release ResizeColumn.
+        let mut watchdog_dirty = false;
+        rt.update(|st, tx| {
+            watchdog_dirty = poll_session_watchdog(st, 0.0, tx);
+        });
+        assert!(watchdog_dirty);
+        assert!(!rt.state.pending_cursor_clear);
+        rt.pointer_move(20.0, 20.0);
+        rt.frame(1.0 / 60.0);
+        assert_ne!(rt.cursor(), Cursor::ResizeColumn);
+
+        // Return to Vault, verify clean state, then test mid-drag wipe_vault_view (lock).
+        rt.update(|st, _| st.navigate_to(Screen::Vault));
+        rt.pointer_up(20.0, 20.0);
+        settle_vault_layout(&mut rt);
+        let left_r2 = rt.presented("vault-splitter-left").unwrap().0;
+        let (lx2, ly2) = (left_r2[0] + left_r2[2] * 0.5, left_r2[1] + left_r2[3] * 0.5);
+        rt.pointer_move(lx2, ly2);
+        rt.pointer_down(lx2, ly2);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx2 + 50.0, ly2);
+        rt.frame(1.0 / 60.0);
+        rt.update(|st, _| st.wipe_vault_view());
+        assert!(rt.state.active_splitter_drag.is_none());
+        assert!(rt.state.pending_cursor_clear);
+        assert_eq!(rt.state.sidebar_width, DEFAULT_VAULT_SIDEBAR_WIDTH);
+        assert!(!layout_path.exists());
+        rt.update(|st, tx| {
+            watchdog_dirty = poll_session_watchdog(st, 0.0, tx);
+        });
+        assert!(watchdog_dirty);
+        assert!(!rt.state.pending_cursor_clear);
+        rt.pointer_move(20.0, 20.0);
+        rt.frame(1.0 / 60.0);
+        assert_ne!(rt.cursor(), Cursor::ResizeColumn);
+
+        // 2. Mid-drag update handoff cancels drag and disables splitter without persisting.
+        rt.update(|st, _| st.screen = Screen::Vault);
+        rt.pointer_up(20.0, 20.0);
+        settle_vault_layout(&mut rt);
+        let left_r3 = rt.presented("vault-splitter-left").unwrap().0;
+        let (lx3, ly3) = (left_r3[0] + left_r3[2] * 0.5, left_r3[1] + left_r3[3] * 0.5);
+        rt.pointer_move(lx3, ly3);
+        rt.pointer_down(lx3, ly3);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx3 + 50.0, ly3);
+        rt.frame(1.0 / 60.0);
+        rt.update(|st, _| st.do_apply_update());
+        assert!(rt.state.active_splitter_drag.is_none());
+        assert!(rt.state.pending_cursor_clear);
+        assert_eq!(rt.state.sidebar_width, DEFAULT_VAULT_SIDEBAR_WIDTH);
+        assert!(!layout_path.exists());
+        rt.update(|st, tx| {
+            watchdog_dirty = poll_session_watchdog(st, 0.0, tx);
+        });
+        assert!(watchdog_dirty);
+        assert!(!rt.state.pending_cursor_clear);
+        rt.pointer_move(20.0, 20.0);
+        rt.frame(1.0 / 60.0);
+        assert_ne!(rt.cursor(), Cursor::ResizeColumn);
+
+        // 3. Mid-drag viewport resize after establishing a live preview, followed by DIRECT
+        // pointer_up (no pointer_move after resize), must cancel cleanly without committing.
+        rt.update(|st, _| {
+            st.busy_label = None;
+            st.busy_kind = None;
+            st.pending_quit = false;
+            st.update_handoff_confirming = None;
+        });
+        rt.pointer_up(20.0, 20.0);
+        settle_vault_layout(&mut rt);
+        let right_r = rt.presented("vault-splitter-right").unwrap().0;
+        let (rx, ry) = (right_r[0] + right_r[2] * 0.5, right_r[1] + right_r[3] * 0.5);
+        rt.pointer_move(rx, ry);
+        rt.pointer_down(rx, ry);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(rx + 60.0, ry);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - 328.0).abs() <= 1.0);
+        rt.set_viewport((900.0, 580.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(rx + 60.0, ry);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.active_splitter_drag.is_none());
+        assert_eq!(rt.state.list_width, DEFAULT_VAULT_LIST_WIDTH);
+        assert!(!layout_path.exists());
+
+        // 4. Mid-drag viewport resize followed by pointer_move (before pointer_up) must cancel
+        // immediately in Phase::Move, roll back preview, release cursor, and never write disk.
+        rt.set_viewport((1040.0, 680.0), 1.0);
+        settle_vault_layout(&mut rt);
+        let right_r2 = rt.presented("vault-splitter-right").unwrap().0;
+        let (rx2, ry2) = (right_r2[0] + right_r2[2] * 0.5, right_r2[1] + right_r2[3] * 0.5);
+        rt.pointer_move(rx2, ry2);
+        rt.pointer_down(rx2, ry2);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(rx2 + 50.0, ry2);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.active_splitter_drag.is_some());
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - 318.0).abs() <= 1.0);
+        rt.set_viewport((900.0, 580.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(20.0, 20.0);
+        settle_vault_layout(&mut rt);
+        assert!(rt.state.active_splitter_drag.is_none());
+        assert_ne!(rt.cursor(), Cursor::ResizeColumn);
+        assert_eq!(rt.state.list_width, DEFAULT_VAULT_LIST_WIDTH);
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - DEFAULT_VAULT_LIST_WIDTH).abs() <= 0.5);
+        assert!(!layout_path.exists());
+        rt.pointer_up(20.0, 20.0);
+        rt.frame(1.0 / 60.0);
+        assert_ne!(rt.cursor(), Cursor::ResizeColumn);
+
+        // 5. Sub-logical-pixel high-DPI resize crossing floor() budget (901.0 -> 900.5 at 2x DPI)
+        // followed by direct pointer_up must also cancel cleanly without committing.
+        rt.set_viewport((901.0, 580.0), 2.0);
+        settle_vault_layout(&mut rt);
+        let right_r3 = rt.presented("vault-splitter-right").unwrap().0;
+        let (rx3, ry3) = (right_r3[0] + right_r3[2] * 0.5, right_r3[1] + right_r3[3] * 0.5);
+        rt.pointer_move(rx3, ry3);
+        rt.pointer_down(rx3, ry3);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(rx3 + 40.0, ry3);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - 308.0).abs() <= 1.0);
+        rt.set_viewport((900.5, 580.0), 2.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(rx3 + 40.0, ry3);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.active_splitter_drag.is_none());
+        assert_eq!(rt.state.list_width, DEFAULT_VAULT_LIST_WIDTH);
+        assert!(!layout_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_splitter_persists_widths_to_ui_layout_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "vkey-ui-layout-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout_path = dir.join("ui_layout.json");
+
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut st = sample_state(Screen::Vault);
+        st.ui_layout_path = Some(layout_path.clone());
+        let mut rt = Runtime::new(st, view, (1040.0, 680.0), env);
+        rt.frame(0.0);
+
+        let left_r = rt.presented("vault-splitter-left").unwrap().0;
+        let (lx, ly) = (left_r[0] + left_r[2] * 0.5, left_r[1] + left_r[3] * 0.5);
+        rt.pointer_move(lx, ly);
+        rt.pointer_down(lx, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx + 44.0, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(lx + 44.0, ly);
+        rt.frame(1.0 / 60.0);
+
+        let saved = UiLayoutPrefs::load_or_default(&layout_path).unwrap();
+        assert!((saved.sidebar_width - 240.0).abs() <= 1.0);
+        assert_eq!(saved.list_width, DEFAULT_VAULT_LIST_WIDTH);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_splitter_cascade_drag_commits_and_persists_both_columns() {
+        let dir = std::env::temp_dir().join(format!(
+            "vkey-ui-cascade-commit-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let layout_path = dir.join("ui_layout.json");
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut st = sample_state(Screen::Vault);
+        st.ui_layout_path = Some(layout_path.clone());
+        st.sidebar_width = 300.0;
+        st.list_width = 278.0;
+        let mut rt = Runtime::new(st, view, (900.0, 580.0), env);
+        rt.frame(0.0);
+
+        let left_r = rt.presented("vault-splitter-left").unwrap().0;
+        let (lx, ly) = (left_r[0] + left_r[2] * 0.5, left_r[1] + left_r[3] * 0.5);
+        rt.pointer_move(lx, ly);
+        rt.pointer_down(lx, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(lx + 40.0, ly);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(lx + 40.0, ly);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.sidebar_width, 340.0);
+        assert_eq!(rt.state.list_width, 238.0);
+        let saved = UiLayoutPrefs::load_or_default(&layout_path).unwrap();
+        assert_eq!(saved.sidebar_width, 340.0);
+        assert_eq!(saved.list_width, 238.0);
+
+        // Widening the window keeps the explicitly cascaded (340, 238) preferences.
+        rt.set_viewport((1400.0, 720.0), 1.0);
+        settle_vault_layout(&mut rt);
+        assert!((rt.presented("vault-sidebar").unwrap().0[2] - 340.0).abs() <= 0.5);
+        assert!((rt.presented("vault-mid-col").unwrap().0[2] - 238.0).abs() <= 0.5);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
