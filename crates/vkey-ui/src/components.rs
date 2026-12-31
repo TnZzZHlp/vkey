@@ -73,24 +73,47 @@ pub fn sync_status_pill(p: &Palette, label: String, dot_color: Color) -> El {
         )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarUpdateStyle {
+    Default,
+    Highlight,
+    UpToDate,
+}
+
 pub fn toolbar_update_btn<S: 'static>(
     key: &'static str,
     a11y_label: String,
     label: String,
-    highlight: bool,
+    style: ToolbarUpdateStyle,
     disabled: bool,
     p: &Palette,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let (bg, hover_bg, fg, icon_fg) = if highlight {
-        (p.primary, p.primary_hover, p.on_primary, p.on_primary)
-    } else {
-        (
+    let (bg, hover_bg, fg, icon_fg, icon, border) = match style {
+        ToolbarUpdateStyle::Highlight => (
+            p.primary,
+            p.primary_hover,
+            p.on_primary,
+            p.on_primary,
+            &icons::DOWNLOAD,
+            None,
+        ),
+        ToolbarUpdateStyle::UpToDate => (
+            p.surface_container_lowest,
+            p.hover_surface,
+            p.secondary,
+            p.secondary,
+            &icons::CHECK_CIRCLE,
+            Some(p.secondary.alpha(0.45)),
+        ),
+        ToolbarUpdateStyle::Default => (
             p.surface_container_lowest,
             p.hover_surface,
             p.on_surface,
             p.on_surface_variant,
-        )
+            &icons::DOWNLOAD,
+            Some(p.outline_variant),
+        ),
     };
     let mut r = row()
         .key(key)
@@ -103,10 +126,10 @@ pub fn toolbar_update_btn<S: 'static>(
         .radius(R_DEFAULT)
         .fill(bg)
         .motion(motion::SNAPPY)
-        .child(ic(&icons::DOWNLOAD, 15.0, icon_fg))
+        .child(ic(icon, 15.0, icon_fg))
         .child(text(label).min_w(0.0).truncate().font(LABEL_SM).color(fg));
-    if !highlight {
-        r = r.border(1.0, p.outline_variant);
+    if let Some(border_color) = border {
+        r = r.border(1.0, border_color);
     }
     if disabled {
         r = r.opacity(0.5);

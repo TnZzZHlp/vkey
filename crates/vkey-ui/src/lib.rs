@@ -25,6 +25,7 @@ use vkey_win::pipe::current_user_sid;
 use zeroize::{Zeroize, Zeroizing};
 
 const COPY_TOAST_TTL: Duration = Duration::from_secs(3);
+const UPDATE_UP_TO_DATE_TTL: Duration = Duration::from_secs(3);
 pub(crate) const UI_VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/vkey-icon.png");
 pub(crate) const VAULT_DIVIDER_WIDTH: f32 = 1.0;
@@ -488,6 +489,9 @@ pub struct UiState {
     pub(crate) last_search_query: String,
     pub(crate) detail_password_revealed: bool,
     pub(crate) copy_toast: Option<(String, Instant)>,
+    /// Temporary inline feedback `(version, expires_at)` shown inside the toolbar update button
+    /// after a manual check confirms the app is already up to date.
+    pub(crate) update_up_to_date: Option<(String, Instant)>,
     pub(crate) last_totp_tick: u64,
     pub(crate) ui_layout_path: Option<std::path::PathBuf>,
     pub(crate) sidebar_width: f32,
@@ -589,6 +593,7 @@ impl Default for UiState {
             last_search_query: String::new(),
             detail_password_revealed: false,
             copy_toast: None,
+            update_up_to_date: None,
             last_totp_tick: 0,
             ui_layout_path: Some(ui_layout_path),
             sidebar_width: layout_prefs.sidebar_width,
@@ -1142,7 +1147,46 @@ impl UiState {
         self.status = Some(st);
     }
 
-    pub(crate) fn toolbar_update_descriptor(&self) -> (String, String, bool, bool, bool) {
+    pub(crate) fn set_update_up_to_date(&mut self, version: String) {
+        self.set_update_up_to_date_with_ttl(version, UPDATE_UP_TO_DATE_TTL);
+    }
+
+    fn set_update_up_to_date_with_ttl(&mut self, version: String, ttl: Duration) {
+        let expires_at = Instant::now() + ttl;
+        self.update_up_to_date = Some((version, expires_at));
+        if let Some(waker) = self.waker.clone() {
+            std::thread::spawn(move || {
+                // Compute remaining duration against the shared `expires_at` deadline so thread
+                // spawn latency never extends the wakeup past `expires_at + 15ms`.
+                let remaining = expires_at.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    std::thread::sleep(remaining + Duration::from_millis(15));
+                }
+                waker();
+            });
+        }
+    }
+
+    pub(crate) fn expire_update_up_to_date_at(&mut self, now: Instant) -> bool {
+        if let Some((_, expires_at)) = &self.update_up_to_date
+            && now >= *expires_at
+        {
+            self.update_up_to_date = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn toolbar_update_descriptor(
+        &self,
+    ) -> (String, String, components::ToolbarUpdateStyle, bool, bool) {
+        self.toolbar_update_descriptor_at(Instant::now())
+    }
+
+    pub(crate) fn toolbar_update_descriptor_at(
+        &self,
+        now: Instant,
+    ) -> (String, String, components::ToolbarUpdateStyle, bool, bool) {
         let update_handoff = self.is_update_handoff_active();
         let any_busy = self.busy_label.is_some() || update_handoff;
         let daemon_disconnected = self.status.is_none();
@@ -1159,12 +1203,20 @@ impl UiState {
             .status
             .as_ref()
             .is_some_and(|st| st.update.ready_to_apply || available_ver.is_some());
+        let up_to_date_ver = (!daemon_disconnected)
+            .then(|| {
+                self.update_up_to_date
+                    .as_ref()
+                    .filter(|(_, expires_at)| now < *expires_at)
+                    .map(|(v, _)| v.trim().trim_start_matches('v'))
+            })
+            .flatten();
 
         if self.pending_quit || self.update_handoff_confirming.is_some() {
             (
                 "正在重启以完成更新".to_string(),
                 "正在重启…".to_string(),
-                true,
+                components::ToolbarUpdateStyle::Highlight,
                 true,
                 true,
             )
@@ -1172,7 +1224,7 @@ impl UiState {
             (
                 "正在下载并应用更新".to_string(),
                 "更新中…".to_string(),
-                true,
+                components::ToolbarUpdateStyle::Highlight,
                 true,
                 true,
             )
@@ -1180,7 +1232,7 @@ impl UiState {
             (
                 "正在检查更新".to_string(),
                 "检查中…".to_string(),
-                false,
+                components::ToolbarUpdateStyle::Default,
                 true,
                 false,
             )
@@ -1189,12 +1241,37 @@ impl UiState {
                 Some(v) => (format!("应用更新，版本 v{v}"), format!("更新 v{v}")),
                 None => ("立即应用更新".to_string(), "立即更新".to_string()),
             };
-            (a11y_label, label, true, rpc_disabled, true)
+            (
+                a11y_label,
+                label,
+                components::ToolbarUpdateStyle::Highlight,
+                rpc_disabled,
+                true,
+            )
+        } else if let Some(ver) = up_to_date_ver {
+            let (a11y_label, label) = if ver.is_empty() {
+                (
+                    "已是最新版本，重新检查更新".to_string(),
+                    "已是最新".to_string(),
+                )
+            } else {
+                (
+                    format!("已是最新版本 v{ver}，重新检查更新"),
+                    format!("已是最新 v{ver}"),
+                )
+            };
+            (
+                a11y_label,
+                label,
+                components::ToolbarUpdateStyle::UpToDate,
+                rpc_disabled,
+                false,
+            )
         } else {
             (
                 "检查更新".to_string(),
                 "检查更新".to_string(),
-                false,
+                components::ToolbarUpdateStyle::Default,
                 rpc_disabled,
                 false,
             )
@@ -1202,13 +1279,13 @@ impl UiState {
     }
 
     pub(crate) fn toolbar_update_button(&self, key: &'static str, p: &Palette) -> El {
-        let (a11y_label, label, highlight, disabled, is_apply) = self.toolbar_update_descriptor();
+        let (a11y_label, label, style, disabled, is_apply) = self.toolbar_update_descriptor();
         if is_apply {
             components::toolbar_update_btn(
                 key,
                 a11y_label,
                 label,
-                highlight,
+                style,
                 disabled,
                 p,
                 UiState::do_apply_update,
@@ -1218,7 +1295,7 @@ impl UiState {
                 key,
                 a11y_label,
                 label,
-                highlight,
+                style,
                 disabled,
                 p,
                 UiState::do_check_update,
@@ -1306,6 +1383,7 @@ impl UiState {
         self.last_search_query.clear();
         self.detail_password_revealed = false;
         self.copy_toast = None;
+        self.update_up_to_date = None;
         self.cancel_edit();
         self.confirm_delete_item = false;
         self.password_history_open = false;
@@ -1366,10 +1444,15 @@ impl UiState {
                     && !st.last_sync_failed
                     && st.last_sync_at.is_some();
                 self.apply_daemon_status(st);
-                if external_sync_succeeded {
-                    return self.reload_vault_items();
-                }
-                true
+                let ok = if external_sync_succeeded {
+                    self.reload_vault_items()
+                } else {
+                    true
+                };
+                // Measure the next periodic session check from completion so a slow Status/reload
+                // RPC never immediately triggers a back-to-back check in the same watchdog tick.
+                self.last_session_check = Instant::now();
+                ok
             }
             Ok(RpcResponse::Status(st)) => {
                 self.wipe_vault_view();
@@ -1894,17 +1977,36 @@ impl UiState {
                 }
             },
             AsyncRpcKind::CheckUpdate => match ev.result {
-                Ok(RpcResponse::Update(u)) => {
-                    self.banner = Some((
-                        false,
-                        match u.available_version {
-                            Some(v) => format!("发现新版本 v{v}（当前 v{}）", u.current_version),
-                            None => format!("已是最新版本 v{}", u.current_version),
-                        },
-                    ));
-                    self.refresh_preserving_active_session(false);
-                }
+                Ok(RpcResponse::Update(u)) => match u.available_version {
+                    Some(v) => {
+                        self.update_up_to_date = None;
+                        self.banner = Some((
+                            false,
+                            format!("发现新版本 v{v}（当前 v{}）", u.current_version),
+                        ));
+                        self.refresh_preserving_active_session(false);
+                    }
+                    None => {
+                        // Refresh daemon status BEFORE starting the visible 3s TTL timer so slow
+                        // status IPC never eats into the feedback window, and session invalidation
+                        // during refresh never leaves stale inline feedback behind.
+                        self.refresh_preserving_active_session(false);
+                        let still_up_to_date = self.screen != Screen::Unlock
+                            && self.status.as_ref().is_some_and(|st| {
+                                !st.update.ready_to_apply
+                                    && st
+                                        .update
+                                        .available_version
+                                        .as_deref()
+                                        .is_none_or(|v| v.trim().trim_start_matches('v').is_empty())
+                            });
+                        if still_up_to_date {
+                            self.set_update_up_to_date(u.current_version);
+                        }
+                    }
+                },
                 Ok(RpcResponse::Error { message }) | Err(message) => {
+                    self.update_up_to_date = None;
                     if message.contains("服务端已移至回收站") {
                         self.confirm_delete_item = false;
                         self.cancel_edit();
@@ -2114,6 +2216,7 @@ impl UiState {
     }
 
     pub(crate) fn do_check_update(&mut self) {
+        self.update_up_to_date = None;
         self.spawn_async_rpc(
             "正在检查更新…",
             AsyncRpcKind::CheckUpdate,
@@ -2125,6 +2228,7 @@ impl UiState {
         if self.busy_label.is_some() || self.is_update_handoff_active() {
             return;
         }
+        self.update_up_to_date = None;
         // Snapshot the current daemon version and expected target version before sending
         // `ApplyUpdate` so transport-error confirmation never misinterprets a pre-existing
         // UI/daemon version mismatch as a completed upgrade.
@@ -2270,6 +2374,11 @@ pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
         && shown_at.elapsed() >= COPY_TOAST_TTL
     {
         s.copy_toast = None;
+        dirty = true;
+    }
+
+    // Auto-dismiss temporary "already up to date" update button feedback after TTL.
+    if s.expire_update_up_to_date_at(Instant::now()) {
         dirty = true;
     }
 
@@ -2524,6 +2633,7 @@ mod tests {
             last_search_query: String::new(),
             detail_password_revealed: false,
             copy_toast: None,
+            update_up_to_date: None,
             last_totp_tick: 0,
             ui_layout_path: None,
             sidebar_width: DEFAULT_VAULT_SIDEBAR_WIDTH,
@@ -5907,5 +6017,321 @@ mod tests {
                 .as_ref()
                 .is_some_and(|(is_err, msg)| *is_err && msg.contains("但本地同步刷新失败"))
         );
+    }
+
+    #[test]
+    fn toolbar_update_up_to_date_boundaries_layout_themes_and_transitions() {
+        use std::sync::Arc;
+
+        // 1. Deterministic TTL boundaries (0ms, 2999ms -> UpToDate; 3000ms, 3001ms -> Default).
+        let base = Instant::now();
+        let deadline_3s = base + UPDATE_UP_TO_DATE_TTL;
+        let mut st = sample_state(Screen::Vault);
+        st.status = Some(make_test_daemon_status(true, Some(1), UI_VERSION, None, false));
+        st.update_up_to_date = Some((format!("v{UI_VERSION}"), deadline_3s));
+
+        for offset_ms in [0u64, 2999] {
+            let t = base + Duration::from_millis(offset_ms);
+            let (a11y, label, style, disabled, is_apply) = st.toolbar_update_descriptor_at(t);
+            assert_eq!(a11y, format!("已是最新版本 v{UI_VERSION}，重新检查更新"));
+            assert_eq!(label, format!("已是最新 v{UI_VERSION}"));
+            assert_eq!(style, components::ToolbarUpdateStyle::UpToDate);
+            assert!(!disabled);
+            assert!(!is_apply);
+            assert!(!st.expire_update_up_to_date_at(t));
+            assert!(st.update_up_to_date.is_some());
+        }
+
+        // Empty version falls back cleanly without dangling "v".
+        st.update_up_to_date = Some(("  ".into(), deadline_3s));
+        let (a11y_empty, label_empty, style_empty, _, _) = st.toolbar_update_descriptor_at(base);
+        assert_eq!(a11y_empty, "已是最新版本，重新检查更新");
+        assert_eq!(label_empty, "已是最新");
+        assert_eq!(style_empty, components::ToolbarUpdateStyle::UpToDate);
+
+        // Exact 3000ms and 3001ms boundary revert to Default and expire cleanly.
+        st.update_up_to_date = Some((UI_VERSION.into(), deadline_3s));
+        let t_exact = deadline_3s;
+        let t_after = deadline_3s + Duration::from_millis(1);
+        for t in [t_exact, t_after] {
+            let (a11y, label, style, _, _) = st.toolbar_update_descriptor_at(t);
+            assert_eq!(a11y, "检查更新");
+            assert_eq!(label, "检查更新");
+            assert_eq!(style, components::ToolbarUpdateStyle::Default);
+        }
+        assert!(st.expire_update_up_to_date_at(t_exact));
+        assert!(st.update_up_to_date.is_none());
+
+        // 2. Background update discovery immediately overrides UpToDate with Highlight.
+        st.update_up_to_date = Some((UI_VERSION.into(), deadline_3s));
+        st.status = Some(make_test_daemon_status(
+            true,
+            Some(1),
+            UI_VERSION,
+            Some("9.9.9"),
+            false,
+        ));
+        let (a11y, label, style, disabled, is_apply) = st.toolbar_update_descriptor_at(base);
+        assert_eq!(a11y, "应用更新，版本 v9.9.9");
+        assert_eq!(label, "更新 v9.9.9");
+        assert_eq!(style, components::ToolbarUpdateStyle::Highlight);
+        assert!(!disabled);
+        assert!(is_apply);
+
+        // 3. Disconnected daemon disables button and does not display stale UpToDate.
+        st.status = None;
+        let (a11y, label, style, disabled, is_apply) = st.toolbar_update_descriptor_at(base);
+        assert_eq!(a11y, "检查更新");
+        assert_eq!(label, "检查更新");
+        assert_eq!(style, components::ToolbarUpdateStyle::Default);
+        assert!(disabled);
+        assert!(!is_apply);
+
+        // 4. Vault <-> Settings bidirectional navigation preserves the exact original deadline;
+        //    wipe_vault_view clears it.
+        st.status = Some(make_test_daemon_status(true, Some(1), UI_VERSION, None, false));
+        st.navigate_to(Screen::Settings);
+        assert_eq!(st.update_up_to_date.as_ref().map(|(_, d)| *d), Some(deadline_3s));
+        assert_eq!(
+            st.toolbar_update_descriptor_at(base + Duration::from_millis(2999)).2,
+            components::ToolbarUpdateStyle::UpToDate
+        );
+        st.navigate_to(Screen::Vault);
+        assert_eq!(st.update_up_to_date.as_ref().map(|(_, d)| *d), Some(deadline_3s));
+        assert_eq!(
+            st.toolbar_update_descriptor_at(base + Duration::from_millis(2999)).2,
+            components::ToolbarUpdateStyle::UpToDate
+        );
+        assert_eq!(
+            st.toolbar_update_descriptor_at(deadline_3s).2,
+            components::ToolbarUpdateStyle::Default
+        );
+        st.wipe_vault_view();
+        assert!(st.update_up_to_date.is_none());
+
+        // 5. One-shot waker fires once on or after the unified `expires_at` deadline and expires
+        //    the state.
+        let wake_times = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+        let wake_times_cb = wake_times.clone();
+        st.waker = Some(Arc::new(move || {
+            wake_times_cb.lock().unwrap().push(Instant::now());
+        }));
+        st.status = Some(make_test_daemon_status(true, Some(1), UI_VERSION, None, false));
+        let ttl = Duration::from_millis(50);
+        st.set_update_up_to_date_with_ttl(UI_VERSION.into(), ttl);
+        let scheduled_deadline = st.update_up_to_date.as_ref().unwrap().1;
+        assert_eq!(
+            st.toolbar_update_descriptor_at(scheduled_deadline - Duration::from_millis(1)).2,
+            components::ToolbarUpdateStyle::UpToDate
+        );
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while wake_times.lock().unwrap().is_empty() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first_woke = {
+            let times = wake_times.lock().unwrap();
+            assert_eq!(times.len(), 1);
+            times[0]
+        };
+        assert!(first_woke >= scheduled_deadline);
+        assert!(st.expire_update_up_to_date_at(first_woke));
+        assert!(st.update_up_to_date.is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(wake_times.lock().unwrap().len(), 1);
+
+        // 6. Long version renders cleanly without overlap or overflow on Vault & Settings
+        //    at 900x580 in both Light and Dark themes, and clicking triggers re-check.
+        let long_ver = "9.9.9-beta.123456";
+        for system_dark in [false, true] {
+            let env = Env {
+                system_dark,
+                scale: 1.0,
+            };
+            let mut v_st = sample_state(Screen::Vault);
+            v_st.active_session_id = Some(1);
+            v_st.status = Some(make_test_daemon_status(true, Some(1), long_ver, None, false));
+            v_st.update_up_to_date = Some((long_ver.into(), Instant::now() + UPDATE_UP_TO_DATE_TTL));
+            let mut vrt = Runtime::new(v_st, view, (900.0, 580.0), env);
+            vrt.frame(0.0);
+            let vault_rects = [
+                vrt.presented("vault-search-input").unwrap().0,
+                vrt.presented("sync-status-pill").unwrap().0,
+                vrt.presented("hdr-update").unwrap().0,
+                vrt.presented("hdr-sync").unwrap().0,
+                vrt.presented("hdr-lock").unwrap().0,
+                vrt.presented("hdr-settings").unwrap().0,
+            ];
+            for [x, y, w, h] in vault_rects {
+                assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0);
+                assert!(x + w <= 900.0 && y + h <= 100.0);
+            }
+            assert!(vault_rects[2][2] <= 140.5);
+            for pair in vault_rects.windows(2) {
+                assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5);
+            }
+
+            // Clicking while UpToDate clears it and starts a fresh CheckUpdate.
+            vrt.click("hdr-update");
+            assert!(vrt.state.update_up_to_date.is_none());
+            assert_eq!(vrt.state.busy_kind, Some(AsyncRpcKind::CheckUpdate));
+
+            // Settings toolbar at 900x580 also stays clean with no overlap.
+            let mut s_st = sample_state(Screen::Settings);
+            s_st.active_session_id = Some(1);
+            s_st.status = Some(make_test_daemon_status(true, Some(1), long_ver, None, false));
+            s_st.update_up_to_date = Some((long_ver.into(), Instant::now() + UPDATE_UP_TO_DATE_TTL));
+            let mut srt = Runtime::new(s_st, view, (900.0, 580.0), env);
+            srt.frame(0.0);
+            let set_rects = [
+                srt.presented("sync-status-pill").unwrap().0,
+                srt.presented("set-update").unwrap().0,
+                srt.presented("set-sync").unwrap().0,
+                srt.presented("set-lock").unwrap().0,
+            ];
+            for [x, y, w, h] in set_rects {
+                assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0);
+                assert!(x + w <= 900.0 && y + h <= 100.0);
+            }
+            assert!(set_rects[1][2] <= 140.5);
+            for pair in set_rects.windows(2) {
+                assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_update_up_to_date_rpc_flow_and_error_recovery() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let status_calls_srv = status_calls.clone();
+        let detail_item = sample_state(Screen::Vault).selected_detail.unwrap();
+        let srv = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => {
+                status_calls_srv.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                RpcResponse::Status(make_test_daemon_status(true, Some(1), UI_VERSION, None, false))
+            }
+            RpcRequest::GetVaultItem { .. } | RpcRequest::GetVaultItemForSession { .. } => {
+                RpcResponse::VaultItem(detail_item.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        let mut st = sample_state(Screen::Vault);
+        st.ctl_pipe = Some(srv.sock_path.clone());
+        st.ipc_token_path = srv.token_path.clone();
+        st.active_session_id = Some(1);
+        st.last_seen_sync_revision = 1;
+        st.status = Some(make_test_daemon_status(true, Some(1), UI_VERSION, None, false));
+        st.busy_kind = Some(AsyncRpcKind::CheckUpdate);
+        st.busy_label = Some("正在检查更新…");
+        let rpc_gen = st.rpc_generation;
+
+        // 1. CheckUpdate returning no available_version shows inline in the button, not a banner,
+        //    and resets `last_session_check` on completion so the same watchdog tick does NOT
+        //    immediately fire a redundant second Status RPC.
+        let before_check = Instant::now();
+        st.last_session_check = before_check - Duration::from_secs(10);
+        st.rpc_tx
+            .send(AsyncRpcEvent {
+                generation: rpc_gen,
+                kind: AsyncRpcKind::CheckUpdate,
+                result: Ok(RpcResponse::Update(vkey_ipc::UpdateInfo {
+                    current_version: UI_VERSION.into(),
+                    available_version: None,
+                    release_notes: None,
+                    ready_to_apply: false,
+                })),
+            })
+            .unwrap();
+        let now_sec = 1_700_000_010;
+        assert!(poll_session_watchdog_at(&mut st, now_sec));
+        assert_eq!(status_calls.load(Ordering::SeqCst), 1);
+        assert!(st.last_session_check >= before_check + Duration::from_millis(50));
+        assert!(st.banner.is_none());
+        let saved_deadline = st.update_up_to_date.as_ref().map(|(_, d)| *d);
+        assert!(saved_deadline.is_some());
+
+        // Selecting another vault item must preserve the toolbar up-to-date deadline unchanged.
+        st.select_item("login-1".into());
+        assert_eq!(st.update_up_to_date.as_ref().map(|(_, d)| *d), saved_deadline);
+
+        // Stabilize watchdog observation fields so the next dirty=true proves TTL expiry itself.
+        assert!(!poll_session_watchdog_at(&mut st, now_sec));
+
+        // After TTL expires, watchdog returns dirty=true and clears inline state.
+        st.update_up_to_date = Some((
+            UI_VERSION.into(),
+            Instant::now() - Duration::from_millis(50),
+        ));
+        assert!(poll_session_watchdog_at(&mut st, now_sec));
+        assert!(st.update_up_to_date.is_none());
+
+        // 2. Stale CheckUpdate response with old generation is discarded.
+        st.rpc_generation = st.rpc_generation.wrapping_add(1);
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: rpc_gen,
+            kind: AsyncRpcKind::CheckUpdate,
+            result: Ok(RpcResponse::Update(vkey_ipc::UpdateInfo {
+                current_version: UI_VERSION.into(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            })),
+        });
+        assert!(st.update_up_to_date.is_none());
+
+        // 3. Re-check failure clears any prior up-to-date feedback and surfaces error banner.
+        st.update_up_to_date = Some((UI_VERSION.into(), Instant::now() + UPDATE_UP_TO_DATE_TTL));
+        st.busy_kind = Some(AsyncRpcKind::CheckUpdate);
+        st.busy_label = Some("正在检查更新…");
+        let cur_gen = st.rpc_generation;
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: cur_gen,
+            kind: AsyncRpcKind::CheckUpdate,
+            result: Ok(RpcResponse::Error {
+                message: "网络超时".into(),
+            }),
+        });
+        assert!(st.update_up_to_date.is_none());
+        assert!(
+            st.banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg == "网络超时")
+        );
+
+        // 4. Session invalidation during post-check refresh does not leave stale up-to-date state.
+        let srv_changed = MockCtlServer::start(1, |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(99),
+                UI_VERSION,
+                None,
+                false,
+            )),
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st.ctl_pipe = Some(srv_changed.sock_path.clone());
+        st.ipc_token_path = srv_changed.token_path.clone();
+        st.banner = None;
+        st.busy_kind = Some(AsyncRpcKind::CheckUpdate);
+        st.busy_label = Some("正在检查更新…");
+        let cur_gen = st.rpc_generation;
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: cur_gen,
+            kind: AsyncRpcKind::CheckUpdate,
+            result: Ok(RpcResponse::Update(vkey_ipc::UpdateInfo {
+                current_version: UI_VERSION.into(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            })),
+        });
+        assert_eq!(st.screen, Screen::Unlock);
+        assert!(st.update_up_to_date.is_none());
     }
 }
