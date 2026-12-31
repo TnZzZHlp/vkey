@@ -241,6 +241,48 @@ pub fn verify_and_unpack_tar_zst(
     Err(UpdaterError::MissingBinaryInArchive)
 }
 
+/// Evaluates a fetched schema 1 manifest against `last_accepted_sequence` and `current_version`.
+/// - Strictly rejects rollbacks (`sequence < last_accepted_sequence`) and any upgrade claiming a
+///   newer version without a strictly greater sequence (`sequence <= last_accepted_sequence`).
+/// - When the remote feed still points to the already-installed release (`sequence == last_accepted_sequence`
+///   and `!is_semver_newer`), verifies the Ed25519 signature and returns "already up to date".
+pub fn evaluate_update_manifest(
+    manifest: Schema1Manifest,
+    target_key: &str,
+    public_keys: &[[u8; 32]],
+    last_accepted_sequence: u64,
+    current_version: &str,
+) -> Result<(UpdateInfo, Option<Schema1Manifest>), UpdaterError> {
+    let is_newer = is_semver_newer(&manifest.version, current_version);
+
+    if !is_newer && last_accepted_sequence > 0 && manifest.sequence == last_accepted_sequence {
+        verify_manifest_target(
+            &manifest,
+            target_key,
+            public_keys,
+            last_accepted_sequence - 1,
+        )?;
+        let info = UpdateInfo {
+            current_version: current_version.to_string(),
+            available_version: None,
+            release_notes: None,
+            ready_to_apply: false,
+        };
+        return Ok((info, None));
+    }
+
+    verify_manifest_target(&manifest, target_key, public_keys, last_accepted_sequence)?;
+
+    let info = UpdateInfo {
+        current_version: current_version.to_string(),
+        available_version: is_newer.then(|| manifest.version.clone()),
+        release_notes: is_newer.then(|| manifest.notes.clone()).flatten(),
+        ready_to_apply: is_newer,
+    };
+
+    Ok((info, is_newer.then_some(manifest)))
+}
+
 /// Fetches AND verifies the schema 1 manifest inside `vkey-daemon` (never spawns `vkey-ui`).
 /// Unverified releases are rejected before being advertised to the user.
 pub async fn check_for_update() -> Result<(UpdateInfo, Option<Schema1Manifest>), UpdaterError> {
@@ -259,23 +301,13 @@ pub async fn check_for_update() -> Result<(UpdateInfo, Option<Schema1Manifest>),
         .json()
         .await?;
 
-    // Verify Ed25519 signature, app/channel identity, and monotonic sequence BEFORE advertising.
-    verify_manifest_target(
-        &manifest,
+    evaluate_update_manifest(
+        manifest,
         TARGET_KEY_WIN_X64,
         &pub_keys,
         seq_state.last_accepted_sequence,
-    )?;
-
-    let is_newer = is_semver_newer(&manifest.version, CURRENT_VERSION);
-    let info = UpdateInfo {
-        current_version: CURRENT_VERSION.to_string(),
-        available_version: is_newer.then(|| manifest.version.clone()),
-        release_notes: manifest.notes.clone(),
-        ready_to_apply: is_newer,
-    };
-
-    Ok((info, is_newer.then_some(manifest)))
+        CURRENT_VERSION,
+    )
 }
 
 /// Downloads, size/SHA-256/Ed25519-verifies, and safely unpacks a `tar_zst` update archive.
@@ -504,6 +536,96 @@ mod tests {
         assert!(matches!(
             verify_manifest_target(&manifest, TARGET_KEY_WIN_X64, &[pub_key], 1),
             Err(UpdaterError::SignatureInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn check_update_treats_signed_same_sequence_current_version_as_up_to_date() {
+        let signing_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let pub_key = signing_key.verifying_key().to_bytes();
+        let sha = "b".repeat(64);
+        let checksum = Checksum::from_hex_sha256(&sha).unwrap();
+
+        let sign_manifest = |sequence: u64, version: &str| {
+            let meta = TargetSigningMeta {
+                app: EXPECTED_APP,
+                artifact: EXPECTED_ARTIFACT,
+                channel: EXPECTED_CHANNEL,
+                sequence,
+                version,
+                target_key: TARGET_KEY_WIN_X64,
+                size: 2048,
+                checksum,
+            };
+            let msg = target_signing_message(meta).unwrap();
+            let sig = B64.encode(signing_key.sign(&msg).to_bytes());
+            let mut targets = HashMap::new();
+            targets.insert(
+                TARGET_KEY_WIN_X64.to_string(),
+                ManifestTarget {
+                    url: format!("https://example.com/vkey-{version}.tar.zst"),
+                    size: 2048,
+                    sha256: sha.clone(),
+                    signature: sig,
+                },
+            );
+            Schema1Manifest {
+                schema: 1,
+                app: EXPECTED_APP.into(),
+                artifact: EXPECTED_ARTIFACT.into(),
+                channel: EXPECTED_CHANNEL.into(),
+                sequence,
+                version: version.into(),
+                notes: Some("Release notes".into()),
+                targets,
+            }
+        };
+
+        // 1. Same sequence + same version -> valid "already up to date", no error
+        let current_manifest = sign_manifest(1798645790, "0.2.1");
+        let (info, pending) = evaluate_update_manifest(
+            current_manifest.clone(),
+            TARGET_KEY_WIN_X64,
+            &[pub_key],
+            1798645790,
+            "0.2.1",
+        )
+        .unwrap();
+        assert_eq!(info.current_version, "0.2.1");
+        assert_eq!(info.available_version, None);
+        assert!(!info.ready_to_apply);
+        assert!(pending.is_none());
+
+        // 2. Same sequence + tampered signature -> still rejected
+        let mut tampered = current_manifest;
+        tampered
+            .targets
+            .get_mut(TARGET_KEY_WIN_X64)
+            .unwrap()
+            .signature = B64.encode([0u8; 64]);
+        assert!(matches!(
+            evaluate_update_manifest(tampered, TARGET_KEY_WIN_X64, &[pub_key], 1798645790, "0.2.1"),
+            Err(UpdaterError::SignatureInvalid(_))
+        ));
+
+        // 3. Same sequence claiming a newer version -> rejected as SequenceRegression
+        let same_seq_newer = sign_manifest(1798645790, "0.2.2");
+        assert!(matches!(
+            evaluate_update_manifest(
+                same_seq_newer,
+                TARGET_KEY_WIN_X64,
+                &[pub_key],
+                1798645790,
+                "0.2.1"
+            ),
+            Err(UpdaterError::SequenceRegression { .. })
+        ));
+
+        // 4. Strictly older sequence -> rejected as SequenceRegression
+        let older_seq = sign_manifest(1798645789, "0.2.1");
+        assert!(matches!(
+            evaluate_update_manifest(older_seq, TARGET_KEY_WIN_X64, &[pub_key], 1798645790, "0.2.1"),
+            Err(UpdaterError::SequenceRegression { .. })
         ));
     }
 
