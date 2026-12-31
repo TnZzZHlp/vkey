@@ -8,32 +8,119 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
-  release-windows:
-    runs-on: windows-latest
+  build-and-sign:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Ensure cross-compile & archive tools
+        run: |
+          pkgs=()
+          command -v llvm-rc >/dev/null || pkgs+=(llvm)
+          command -v lld-link >/dev/null || pkgs+=(lld)
+          command -v clang-cl >/dev/null || pkgs+=(clang)
+          command -v zstd >/dev/null || pkgs+=(zstd)
+          if [ ${#pkgs[@]} -gt 0 ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
 
-      - name: Build release vkey.exe
-        run: cargo build --release --bin vkey
+      - uses: taiki-e/install-action@cargo-xwin
 
-      - name: Package installer, .tar.zst, and sign schema 1 update.json
-        shell: pwsh
+      - name: Cache xwin SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cargo-xwin
+          key: xwin-sdk-v1-x86_64
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win-msvc-release
+
+      - name: Build release vkey.exe (x86_64-pc-windows-msvc)
+        run: cargo xwin build --release --target x86_64-pc-windows-msvc --bin vkey
+
+      - name: Create .tar.zst and sign schema 1 update.json
         env:
           VKEY_UPDATE_SIGNING_KEY_HEX: ${{ secrets.VKEY_UPDATE_SIGNING_KEY_HEX }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          tag="${{ github.ref_name }}"
+          version="${tag#v}"
+          seq="$(date -u +%s)"
+          mkdir -p dist
+          cp target/x86_64-pc-windows-msvc/release/vkey.exe dist/vkey.exe
+
+          # Create POSIX ustar tar wrapped in zstd (level 19, multi-threaded, <= 8 MiB window)
+          tar --format=ustar -cf dist/vkey.tar -C dist vkey.exe
+          zstd -19 -T0 -f dist/vkey.tar -o "dist/vkey-${tag}-windows-x86_64.tar.zst"
+          rm -f dist/vkey.tar
+
+          archive="dist/vkey-${tag}-windows-x86_64.tar.zst"
+          url="https://github.com/${{ github.repository }}/releases/download/${tag}/vkey-${tag}-windows-x86_64.tar.zst"
+
+          # Sign & self-verify schema 1 update.json (native Linux dev build, no LTO)
+          if command -v clang >/dev/null && command -v ld.lld >/dev/null; then
+            export RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld"
+          fi
+          cargo run -p vkey-sign-manifest -- \
+            "$version" "$seq" "$archive" "$url" "dist/update.json" "vkey ${tag} release"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+          retention-days: 1
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win-msvc-test
+      - name: Run Windows workspace tests
+        shell: pwsh
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            $env:RUSTFLAGS = "-C linker=lld-link"
+          }
+          cargo test --workspace --lib --bins --tests
+
+  package-and-publish:
+    runs-on: windows-latest
+    needs: [build-and-sign, test-windows]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Package Inno Setup installer and SHA256SUMS.txt
+        shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           $version = $tag.TrimStart("v")
-          $seq = [int64](Get-Date -UFormat %s)
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\vkey.exe dist\vkey.exe
 
-          # 1. Build Inno Setup user-level installer (%LOCALAPPDATA%, no UAC)
+          # Build Inno Setup user-level installer (%LOCALAPPDATA%, no UAC)
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             $iscc = (Get-Command iscc -ErrorAction Stop).Source
@@ -44,19 +131,7 @@ jobs:
             throw "Expected installer not found: $installer"
           }
 
-          # 2. Create POSIX ustar tar wrapped in zstd (level 19, <= 8 MiB window)
-          tar --format=ustar -cf dist\vkey.tar -C dist vkey.exe
-          zstd -19 -f dist\vkey.tar -o "dist\vkey-$tag-windows-x86_64.tar.zst"
-          Remove-Item dist\vkey.tar
-
           $archive = "dist\vkey-$tag-windows-x86_64.tar.zst"
-          $url = "https://github.com/${{ github.repository }}/releases/download/$tag/vkey-$tag-windows-x86_64.tar.zst"
-
-          # 3. Sign & self-verify schema 1 update.json
-          cargo run --release -p vkey-sign-manifest -- `
-            "$version" "$seq" "$archive" "$url" "dist\update.json" "vkey $tag release"
-
-          # 4. Generate SHA256SUMS.txt
           Get-FileHash dist\vkey.exe, $installer, $archive, dist\update.json -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
             Set-Content -Encoding ascii dist\SHA256SUMS.txt

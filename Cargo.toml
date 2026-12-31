@@ -115,8 +115,7 @@ vkey-win.workspace = true
 winresource = "0.1"
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
 strip = true
 panic = "abort"
 opt-level = "z"   # 最小包体；若优先兼顾 KDF 与签名性能可改为 "s"
