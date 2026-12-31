@@ -61,6 +61,15 @@ struct AsyncRpcEvent {
     result: Result<RpcResponse, String>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct UpdateHandoffConfirm {
+    pub(crate) started_at: Instant,
+    pub(crate) min_bg_generation: u64,
+    pub(crate) pre_daemon_version: String,
+    pub(crate) expected_version: Option<String>,
+    pub(crate) original_error: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Unlock,
@@ -236,7 +245,16 @@ pub struct UiState {
     pub(crate) busy_label: Option<&'static str>,
     pub(crate) busy_kind: Option<AsyncRpcKind>,
     pub(crate) bg_status_in_flight: bool,
+    pub(crate) bg_status_generation: u64,
     pub(crate) pending_quit: bool,
+    /// Set when `do_apply_update` clears cached folders/items so returning to Vault after a
+    /// failed update always reloads both folders and items (even for an empty vault with folders).
+    pub(crate) vault_view_cleared_for_update: bool,
+    /// Snapshot of `(daemon_version, available_version)` captured right before `ApplyUpdate`.
+    pub(crate) pending_update_versions: Option<(String, Option<String>)>,
+    /// Active when `ApplyUpdate` hit a transport error (e.g. broken pipe during daemon shutdown)
+    /// and the UI is briefly probing `Status` to confirm whether the replacement daemon came up.
+    pub(crate) update_handoff_confirming: Option<UpdateHandoffConfirm>,
     pub(crate) rpc_generation: u64,
     /// Separate generation counter for `ApplyUpdate` so vault lock / `wipe_vault_view()` during
     /// daemon update handoff never discards the committed update completion response.
@@ -292,7 +310,11 @@ impl Default for UiState {
             busy_label: None,
             busy_kind: None,
             bg_status_in_flight: false,
+            bg_status_generation: 0,
             pending_quit: false,
+            vault_view_cleared_for_update: false,
+            pending_update_versions: None,
+            update_handoff_confirming: None,
             rpc_generation: 0,
             update_rpc_generation: 0,
             rpc_tx,
@@ -442,6 +464,26 @@ impl UiState {
         self.busy_kind == Some(kind)
     }
 
+    pub(crate) fn is_update_handoff_active(&self) -> bool {
+        self.is_busy_with(AsyncRpcKind::ApplyUpdate)
+            || self.pending_quit
+            || self.update_handoff_confirming.is_some()
+    }
+
+    pub(crate) fn return_from_settings(&mut self) {
+        if self.is_update_handoff_active() {
+            return;
+        }
+        if self.verify_active_session() {
+            if self.vault_view_cleared_for_update && !self.reload_vault_items() {
+                return;
+            }
+            self.navigate_to(Screen::Vault);
+        } else {
+            self.navigate_to(Screen::Unlock);
+        }
+    }
+
     pub(crate) fn apply_daemon_status(&mut self, st: DaemonStatus) {
         if self.status.is_none() || st.sync_revision != self.last_seen_sync_revision {
             self.last_seen_sync_revision = st.sync_revision;
@@ -521,6 +563,7 @@ impl UiState {
         self.last_seen_sync_revision = 0;
         self.pending_sync_base_revision = 0;
         self.last_sync_display_key = None;
+        self.vault_view_cleared_for_update = false;
         self.clear_sensitive_inputs();
         self.navigate_to(Screen::Unlock);
     }
@@ -530,6 +573,7 @@ impl UiState {
             Ok(RpcResponse::Vault { folders, items }) => {
                 self.folders = folders;
                 self.items = items;
+                self.vault_view_cleared_for_update = false;
                 self.selected_detail = None;
                 self.detail_password_revealed = false;
                 self.ensure_valid_filter();
@@ -787,6 +831,8 @@ impl UiState {
             return;
         };
         self.bg_status_in_flight = true;
+        self.bg_status_generation = self.bg_status_generation.wrapping_add(1);
+        let generation = self.bg_status_generation;
         let tx = self.rpc_tx.clone();
         let waker = self.waker.clone();
         let token_path = self.ipc_token_path.clone();
@@ -799,7 +845,7 @@ impl UiState {
                         .map_err(|e| e.to_string())
                 });
             let _ = tx.send(AsyncRpcEvent {
-                generation: 0,
+                generation,
                 kind: AsyncRpcKind::BackgroundStatus,
                 result,
             });
@@ -812,6 +858,49 @@ impl UiState {
     fn handle_async_rpc_event(&mut self, ev: AsyncRpcEvent) {
         if ev.kind == AsyncRpcKind::BackgroundStatus {
             self.bg_status_in_flight = false;
+            if let Some(confirm) = self.update_handoff_confirming.clone() {
+                // Ignore any BackgroundStatus poll initiated before confirmation began so a stale
+                // response from the old daemon cannot prematurely abort handoff confirmation.
+                if ev.generation <= confirm.min_bg_generation {
+                    self.last_session_check = Instant::now();
+                    self.spawn_background_status_poll();
+                    return;
+                }
+                match ev.result {
+                    Ok(RpcResponse::Status(st)) => {
+                        let daemon_ver = st.update.current_version.trim().trim_start_matches('v');
+                        let upgraded = !daemon_ver.is_empty()
+                            && daemon_ver != confirm.pre_daemon_version
+                            && confirm
+                                .expected_version
+                                .as_deref()
+                                .is_none_or(|exp| daemon_ver == exp);
+                        if upgraded {
+                            self.update_handoff_confirming = None;
+                            self.pending_update_versions = None;
+                            self.banner = Some((
+                                false,
+                                format!("后台服务已升级至 v{daemon_ver}，正在重启界面…"),
+                            ));
+                            self.pending_quit = true;
+                        } else if confirm.started_at.elapsed() >= Duration::from_secs(2) {
+                            self.update_handoff_confirming = None;
+                            self.pending_update_versions = None;
+                            self.apply_daemon_status(st);
+                            self.banner = Some((true, confirm.original_error));
+                        }
+                    }
+                    _ => {
+                        if confirm.started_at.elapsed() >= Duration::from_secs(5) {
+                            self.update_handoff_confirming = None;
+                            self.pending_update_versions = None;
+                            self.status = None;
+                            self.banner = Some((true, confirm.original_error));
+                        }
+                    }
+                }
+                return;
+            }
             if let Ok(RpcResponse::Status(st)) = ev.result {
                 self.apply_daemon_status(st);
             }
@@ -936,11 +1025,36 @@ impl UiState {
             },
             AsyncRpcKind::ApplyUpdate => match ev.result {
                 Ok(RpcResponse::Ok { message }) => {
+                    self.update_handoff_confirming = None;
+                    self.pending_update_versions = None;
                     self.banner = Some((false, message));
                     self.pending_quit = true;
                 }
-                Ok(RpcResponse::Error { message }) | Err(message) => {
+                Ok(RpcResponse::Error { message }) => {
+                    self.update_handoff_confirming = None;
+                    self.pending_update_versions = None;
                     self.banner = Some((true, message));
+                }
+                Err(message) => {
+                    // Transport failure may mean the daemon already committed the update and
+                    // shut down before the client finished reading the reply. Probe briefly for
+                    // the replacement daemon before surfacing a disconnect error, comparing
+                    // against the pre-update daemon version and expected target version.
+                    let (pre_daemon_version, expected_version) = self
+                        .pending_update_versions
+                        .clone()
+                        .unwrap_or_else(|| (UI_VERSION.to_string(), None));
+                    let min_bg_generation = self.bg_status_generation;
+                    self.update_handoff_confirming = Some(UpdateHandoffConfirm {
+                        started_at: Instant::now(),
+                        min_bg_generation,
+                        pre_daemon_version,
+                        expected_version,
+                        original_error: message,
+                    });
+                    self.banner = Some((false, "后台服务正在重启，正在确认新版本状态…".into()));
+                    self.last_session_check = Instant::now();
+                    self.spawn_background_status_poll();
                 }
                 _ => {}
             },
@@ -1011,6 +1125,9 @@ impl UiState {
     }
 
     pub(crate) fn do_lock(&mut self) {
+        if self.is_update_handoff_active() {
+            return;
+        }
         match self.rpc(RpcRequest::Lock) {
             Ok(RpcResponse::Ok { message }) => {
                 self.wipe_vault_view();
@@ -1035,6 +1152,9 @@ impl UiState {
     }
 
     pub(crate) fn update_config(&mut self, mutate: impl FnOnce(&mut VkeyConfig)) {
+        if self.is_update_handoff_active() {
+            return;
+        }
         let prev = self.config.clone();
         mutate(&mut self.config);
         match self.rpc(RpcRequest::UpdateSettings {
@@ -1101,6 +1221,38 @@ impl UiState {
     }
 
     pub(crate) fn do_apply_update(&mut self) {
+        if self.busy_label.is_some() || self.is_update_handoff_active() {
+            return;
+        }
+        // Snapshot the current daemon version and expected target version before sending
+        // `ApplyUpdate` so transport-error confirmation never misinterprets a pre-existing
+        // UI/daemon version mismatch as a completed upgrade.
+        let pre_daemon_ver = self
+            .status
+            .as_ref()
+            .map(|st| st.update.current_version.trim().trim_start_matches('v'))
+            .filter(|v| !v.is_empty())
+            .unwrap_or(UI_VERSION)
+            .to_string();
+        let expected_ver = self
+            .status
+            .as_ref()
+            .and_then(|st| st.update.available_version.as_deref())
+            .map(|v| v.trim().trim_start_matches('v'))
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        self.pending_update_versions = Some((pre_daemon_ver, expected_ver));
+
+        // Clear any decrypted vault items and sensitive inputs from UI memory immediately before
+        // starting the update so no sensitive data can linger while session polling is paused.
+        self.folders.clear();
+        self.items.clear();
+        self.vault_view_cleared_for_update = true;
+        self.selected_item_id = None;
+        self.selected_detail = None;
+        self.detail_password_revealed = false;
+        self.copy_toast = None;
+        self.clear_sensitive_inputs();
         self.spawn_async_rpc(
             "正在下载并验签更新…",
             AsyncRpcKind::ApplyUpdate,
@@ -1214,15 +1366,33 @@ pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
 
     // Revalidate daemon session BEFORE computing sync pill display state so tray sync /
     // external cache clears are reflected on the very same watchdog tick.
-    let has_live_session =
-        s.active_session_id.is_some() || s.selected_detail.is_some() || !s.items.is_empty();
-    if has_live_session {
-        if s.last_session_check.elapsed() >= Duration::from_secs(2) && !s.verify_active_session() {
+    // During an update handoff, pause destructive session checks (UI vault secrets were already
+    // cleared on `do_apply_update`), and if confirming a transport disconnect, poll briefly for
+    // the replacement daemon version.
+    if let Some(confirm) = s.update_handoff_confirming.clone() {
+        if confirm.started_at.elapsed() >= Duration::from_secs(5) {
+            s.update_handoff_confirming = None;
+            s.pending_update_versions = None;
+            s.status = None;
+            s.banner = Some((true, confirm.original_error));
             dirty = true;
+        } else if s.last_session_check.elapsed() >= Duration::from_millis(500) {
+            s.last_session_check = Instant::now();
+            s.spawn_background_status_poll();
         }
-    } else if s.last_session_check.elapsed() >= Duration::from_secs(5) {
-        s.last_session_check = Instant::now();
-        s.spawn_background_status_poll();
+    } else if !s.is_update_handoff_active() {
+        let has_live_session =
+            s.active_session_id.is_some() || s.selected_detail.is_some() || !s.items.is_empty();
+        if has_live_session {
+            if s.last_session_check.elapsed() >= Duration::from_secs(2)
+                && !s.verify_active_session()
+            {
+                dirty = true;
+            }
+        } else if s.last_session_check.elapsed() >= Duration::from_secs(5) {
+            s.last_session_check = Instant::now();
+            s.spawn_background_status_poll();
+        }
     }
 
     // Refresh sync badge whenever timestamp, relative bucket, failure state, or revision changes.
@@ -1283,6 +1453,9 @@ pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> 
                 }
             }
             Screen::Settings => {
+                if s.is_update_handoff_active() {
+                    return true;
+                }
                 if s.confirm_clear_cache || s.confirm_logout {
                     s.confirm_clear_cache = false;
                     s.confirm_logout = false;
@@ -1292,12 +1465,7 @@ pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> 
                     s.banner = None;
                     return true;
                 }
-                let target = if s.verify_active_session() {
-                    Screen::Vault
-                } else {
-                    Screen::Unlock
-                };
-                s.navigate_to(target);
+                s.return_from_settings();
                 return true;
             }
         }
@@ -1426,7 +1594,11 @@ mod tests {
             busy_label: None,
             busy_kind: None,
             bg_status_in_flight: false,
+            bg_status_generation: 0,
             pending_quit: false,
+            vault_view_cleared_for_update: false,
+            pending_update_versions: None,
+            update_handoff_confirming: None,
             rpc_generation: 0,
             update_rpc_generation: 0,
             rpc_tx,
@@ -2449,6 +2621,256 @@ mod tests {
 
         assert!(!st.pending_quit);
         assert_eq!(st.banner, Some((true, "验签失败".into())));
+    }
+
+    #[test]
+    fn watchdog_skips_session_check_during_apply_update_and_pending_quit() {
+        let mut st = sample_state(Screen::Settings);
+        st.active_session_id = Some(42);
+        st.last_session_check = Instant::now() - Duration::from_secs(10);
+        st.busy_label = Some("正在下载并验签更新…");
+        st.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+
+        // Even though ctl_pipe points to a nonexistent socket and 10s elapsed, watchdog must
+        // NOT call verify_active_session() or show a disconnect error during ApplyUpdate.
+        poll_session_watchdog_at(&mut st, 1_700_000_000);
+        assert_eq!(st.screen, Screen::Settings);
+        assert_eq!(st.active_session_id, Some(42));
+        assert!(st.banner.is_none());
+
+        // Once ApplyUpdate succeeds and sets pending_quit, watchdog must continue skipping polls.
+        st.busy_label = None;
+        st.busy_kind = None;
+        st.pending_quit = true;
+        poll_session_watchdog_at(&mut st, 1_700_000_001);
+        assert_eq!(st.screen, Screen::Settings);
+        assert_eq!(st.active_session_id, Some(42));
+        assert!(st.banner.is_none());
+
+        // Once neither ApplyUpdate nor pending_quit is active, watchdog resumes fail-closed checks.
+        st.pending_quit = false;
+        poll_session_watchdog_at(&mut st, 1_700_000_002);
+        assert_eq!(st.screen, Screen::Unlock);
+        assert!(st.active_session_id.is_none());
+        assert!(st.banner.as_ref().is_some_and(|(is_err, _)| *is_err));
+    }
+
+    #[test]
+    fn do_apply_update_clears_sensitive_vault_view_and_blocks_navigation() {
+        let mut st = sample_state(Screen::Settings);
+        st.active_session_id = Some(42);
+        assert!(!st.items.is_empty());
+        assert!(st.selected_detail.is_some());
+
+        st.do_apply_update();
+        assert!(st.items.is_empty());
+        assert!(st.selected_detail.is_none());
+        assert!(st.selected_item_id.is_none());
+        assert_eq!(st.screen, Screen::Settings);
+        assert!(st.is_update_handoff_active());
+
+        // Attempting to return to vault during update handoff must be a no-op.
+        st.return_from_settings();
+        assert_eq!(st.screen, Screen::Settings);
+    }
+
+    #[test]
+    fn apply_update_transport_error_confirms_replacement_daemon_and_quits() {
+        let mut st = sample_state(Screen::Settings);
+        st.busy_label = Some("正在下载并验签更新…");
+        st.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let update_gen = st.update_rpc_generation;
+
+        // Simulate BrokenPipe during daemon shutdown handoff.
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Err("无法连接 vkey-daemon: broken pipe".into()),
+        });
+        assert!(!st.pending_quit);
+        assert!(st.update_handoff_confirming.is_some());
+        assert!(matches!(st.banner, Some((false, _))));
+
+        // Replacement daemon comes up with a newer version -> UI confirms and quits cleanly.
+        let new_status = DaemonStatus {
+            unlocked: false,
+            session_id: None,
+            email: "alice@studio.dev".into(),
+            server_url: vkey_core::config::DEFAULT_SERVER_URL.into(),
+            key_count: 0,
+            item_count: 0,
+            cache_bytes: 0,
+            last_sync_at: None,
+            last_sync_failed: false,
+            sync_revision: 0,
+            agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+            },
+            windows_hello_available: false,
+            windows_hello_enabled: false,
+            has_dpapi_wrapped_key: false,
+            session_monitor_active: true,
+            update: vkey_ipc::UpdateInfo {
+                current_version: "9.9.9".into(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            },
+        };
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: st.bg_status_generation,
+            kind: AsyncRpcKind::BackgroundStatus,
+            result: Ok(RpcResponse::Status(new_status)),
+        });
+        assert!(st.pending_quit);
+        assert!(st.update_handoff_confirming.is_none());
+        assert!(matches!(st.banner, Some((false, _))));
+    }
+
+    #[test]
+    fn apply_update_transport_error_ignores_stale_status_and_surfaces_after_grace() {
+        let mut st = sample_state(Screen::Settings);
+        st.bg_status_generation = 10;
+        st.bg_status_in_flight = true; // Simulate an older poll already in flight.
+        st.busy_label = Some("正在下载并验签更新…");
+        st.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let update_gen = st.update_rpc_generation;
+
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Err("无法连接 vkey-daemon: timeout".into()),
+        });
+        assert!(st.update_handoff_confirming.is_some());
+
+        let same_status = DaemonStatus {
+            unlocked: false,
+            session_id: None,
+            email: "alice@studio.dev".into(),
+            server_url: vkey_core::config::DEFAULT_SERVER_URL.into(),
+            key_count: 0,
+            item_count: 0,
+            cache_bytes: 0,
+            last_sync_at: None,
+            last_sync_failed: false,
+            sync_revision: 0,
+            agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+            },
+            windows_hello_available: false,
+            windows_hello_enabled: false,
+            has_dpapi_wrapped_key: false,
+            session_monitor_active: true,
+            update: vkey_ipc::UpdateInfo {
+                current_version: UI_VERSION.into(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            },
+        };
+
+        // 1. Stale poll (generation 10 <= min_gen 10) must be ignored even if elapsed time passed.
+        st.update_handoff_confirming = Some(UpdateHandoffConfirm {
+            started_at: Instant::now() - Duration::from_secs(3),
+            min_bg_generation: 10,
+            pre_daemon_version: UI_VERSION.into(),
+            expected_version: Some("9.9.9".into()),
+            original_error: "无法连接 vkey-daemon: timeout".into(),
+        });
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: 10,
+            kind: AsyncRpcKind::BackgroundStatus,
+            result: Ok(RpcResponse::Status(same_status.clone())),
+        });
+        assert!(st.update_handoff_confirming.is_some());
+        assert!(!st.pending_quit);
+
+        // 2. Fresh poll (generation > 10) after grace window confirms same version still running.
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: st.bg_status_generation,
+            kind: AsyncRpcKind::BackgroundStatus,
+            result: Ok(RpcResponse::Status(same_status)),
+        });
+        assert!(!st.pending_quit);
+        assert!(st.update_handoff_confirming.is_none());
+        assert_eq!(st.banner, Some((true, "无法连接 vkey-daemon: timeout".into())));
+    }
+
+    #[test]
+    fn apply_update_confirmation_does_not_misread_preexisting_version_mismatch_as_success() {
+        let mut st = sample_state(Screen::Settings);
+        // Simulate UI running UI_VERSION while daemon was already on 8.8.8, updating to 9.9.9.
+        let mut mismatched_daemon = DaemonStatus {
+            unlocked: false,
+            session_id: None,
+            email: "alice@studio.dev".into(),
+            server_url: vkey_core::config::DEFAULT_SERVER_URL.into(),
+            key_count: 0,
+            item_count: 0,
+            cache_bytes: 0,
+            last_sync_at: None,
+            last_sync_failed: false,
+            sync_revision: 0,
+            agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+            },
+            windows_hello_available: false,
+            windows_hello_enabled: false,
+            has_dpapi_wrapped_key: false,
+            session_monitor_active: true,
+            update: vkey_ipc::UpdateInfo {
+                current_version: "8.8.8".into(),
+                available_version: Some("9.9.9".into()),
+                release_notes: None,
+                ready_to_apply: true,
+            },
+        };
+        st.status = Some(mismatched_daemon.clone());
+        st.do_apply_update();
+        let update_gen = st.update_rpc_generation;
+
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Err("无法连接 vkey-daemon: broken pipe".into()),
+        });
+        let Some(ref mut confirm) = st.update_handoff_confirming else {
+            panic!("expected confirmation state");
+        };
+        assert_eq!(confirm.pre_daemon_version, "8.8.8");
+        assert_eq!(confirm.expected_version.as_deref(), Some("9.9.9"));
+        confirm.started_at = Instant::now() - Duration::from_secs(3);
+
+        // Old daemon 8.8.8 still responds (despite != UI_VERSION): must NOT treat as upgraded!
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: st.bg_status_generation,
+            kind: AsyncRpcKind::BackgroundStatus,
+            result: Ok(RpcResponse::Status(mismatched_daemon.clone())),
+        });
+        assert!(!st.pending_quit);
+        assert!(st.update_handoff_confirming.is_none());
+        assert_eq!(
+            st.banner,
+            Some((true, "无法连接 vkey-daemon: broken pipe".into()))
+        );
+
+        // Now verify target version 9.9.9 DOES confirm upgrade and quits cleanly.
+        st.update_handoff_confirming = Some(UpdateHandoffConfirm {
+            started_at: Instant::now(),
+            min_bg_generation: st.bg_status_generation,
+            pre_daemon_version: "8.8.8".into(),
+            expected_version: Some("9.9.9".into()),
+            original_error: "无法连接 vkey-daemon: broken pipe".into(),
+        });
+        st.bg_status_generation += 1;
+        mismatched_daemon.update.current_version = "9.9.9".into();
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: st.bg_status_generation,
+            kind: AsyncRpcKind::BackgroundStatus,
+            result: Ok(RpcResponse::Status(mismatched_daemon)),
+        });
+        assert!(st.pending_quit);
+        assert!(st.update_handoff_confirming.is_none());
     }
 
     #[test]

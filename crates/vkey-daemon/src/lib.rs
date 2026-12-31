@@ -482,15 +482,98 @@ fn spawn_ui_process_with_args(args: &[&str]) -> Result<std::process::Child, std:
     Command::new(exe).args(args).spawn()
 }
 
+fn send_graceful_shutdown_sync(
+    ctl_pipe: &str,
+    token: &str,
+    expected_exe: Option<&std::path::Path>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut stream = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(ctl_pipe)
+            .map_err(|e| format!("failed to connect control pipe: {e}"))?;
+        if let Some(target) = expected_exe {
+            let matches = vkey_win::pipe::pipe_server_matches_executable(&stream, target)
+                .map_err(|e| format!("failed to verify control pipe server exe: {e}"))?;
+            if !matches {
+                return Err(
+                    "control pipe server belongs to a different installation; refusing shutdown"
+                        .into(),
+                );
+            }
+        }
+        match vkey_ipc::authenticated_call_sync(&mut stream, token, RpcRequest::Shutdown) {
+            Ok(RpcResponse::Ok { .. }) => Ok(()),
+            Ok(RpcResponse::Error { message }) => Err(message),
+            Ok(_) => Err("unexpected IPC response to Shutdown".into()),
+            Err(e) => Err(format!("IPC Shutdown failed: {e}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected_exe;
+        match vkey_ipc::send_ctl_request(ctl_pipe, token, RpcRequest::Shutdown) {
+            Ok(RpcResponse::Ok { .. }) => Ok(()),
+            Ok(RpcResponse::Error { message }) => Err(message),
+            Ok(_) => Err("unexpected IPC response to Shutdown".into()),
+            Err(e) => Err(format!("IPC Shutdown failed: {e}")),
+        }
+    }
+}
+
+/// Sends an authenticated `RpcRequest::Shutdown` to the running `vkey-daemon` over the per-user
+/// control pipe with a strict 3-second end-to-end timeout so installers or scripts can stop the
+/// daemon gracefully without risking an indefinite hang.
+///
+/// When `expected_exe` is `Some(path)`, verifies on Windows via `GetNamedPipeServerProcessId`
+/// that the control pipe server belongs to `path` (or `<path>.old`) before sending `Shutdown`,
+/// preventing cross-directory shutdowns.
+pub fn request_graceful_shutdown(expected_exe: Option<&std::path::Path>) -> Result<(), String> {
+    let user_sid = current_user_sid().map_err(|e| format!("failed to resolve user SID: {e}"))?;
+    let ctl_pipe = control_pipe_name(&user_sid);
+    let token_path = VkeyConfig::ipc_token_path();
+    let token = zeroize::Zeroizing::new(
+        std::fs::read_to_string(&token_path)
+            .map_err(|e| format!("failed to read IPC auth token: {e}"))?,
+    );
+    let expected_owned = expected_exe.map(std::path::Path::to_path_buf);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = send_graceful_shutdown_sync(&ctl_pipe, token.trim(), expected_owned.as_deref());
+        let _ = tx.send(res);
+    });
+
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err("graceful IPC Shutdown timed out after 3s".into())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("graceful IPC Shutdown worker terminated unexpectedly".into())
+        }
+    }
+}
+
 /// Entrypoint for `vkey-daemon` (single-threaded Tokio runtime, zero GPU initialization).
-pub fn run(minimized: bool, reopen_ui: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    minimized: bool,
+    after_update: bool,
+    reopen_ui: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(run_async(minimized, reopen_ui))
+    rt.block_on(run_async(minimized, after_update, reopen_ui))
 }
 
-async fn run_async(minimized: bool, reopen_ui: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_async(
+    minimized: bool,
+    after_update: bool,
+    reopen_ui: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let config_path = VkeyConfig::config_path();
     let wrapped_key_path = VkeyConfig::wrapped_key_path();
     let vault_cache_path = VkeyConfig::vault_cache_path();
@@ -671,51 +754,166 @@ async fn run_async(minimized: bool, reopen_ui: bool) -> Result<(), Box<dyn std::
         });
     }
 
-    // Reopen UI automatically after an in-app self-update handoff (with bounded retry and
-    // `--after-update` so the dying old UI is never focused), or open once on first-run onboarding.
-    if reopen_ui {
+    // Reopen UI automatically after an in-app self-update or installer upgrade handoff (with
+    // bounded retry and `--after-update` so any dying old UI is never focused), or open once on
+    // first-run onboarding. When upgrading from older versions (e.g. v0.2.1) that did not pass
+    // `--reopen-ui` or quit automatically, gracefully close any lingering pre-existing UI window
+    // and reopen the replacement UI.
+    if reopen_ui || after_update {
         let s = shared.clone();
+        let cutoff_100ns = vkey_win::startup::current_process_creation_time();
         tokio::spawn(async move {
-            for attempt in 1..=3u32 {
-                let res = tokio::task::spawn_blocking(spawn_ui_process_after_update).await;
-                match res {
-                    Ok(Ok(mut child)) => {
-                        // Monitor for up to 12s (> 2x the child's 5s mutex retry window) using
-                        // async sleeps so daemon shutdown can cancel monitoring immediately.
-                        let mut exited_timeout = false;
-                        for _ in 0..120 {
-                            match child.try_wait() {
-                                Ok(Some(status)) => {
-                                    exited_timeout = status.code() == Some(2);
-                                    break;
-                                }
-                                Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
-                                Err(_) => break,
-                            }
-                        }
-                        if !exited_timeout {
+            let mut should_reopen = reopen_ui;
+            if after_update {
+                // If the previous version supports `--reopen-ui`, give it a short grace window
+                // to exit cleanly on its own before posting `WM_CLOSE`.
+                if reopen_ui {
+                    for _ in 0..10 {
+                        let still_open = tokio::task::spawn_blocking(move || {
+                            vkey_win::startup::has_old_ui_window(
+                                vkey_win::startup::UI_WINDOW_TITLE,
+                                cutoff_100ns,
+                            )
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !still_open {
                             break;
                         }
-                        warn!(
-                            attempt,
-                            "replacement vkey-ui timed out waiting for old UI mutex; retrying"
-                        );
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    Ok(Err(err)) => {
-                        error!(%err, attempt, "failed to relaunch vkey-ui after update");
-                    }
-                    Err(err) => {
-                        error!(%err, attempt, "relaunch vkey-ui task panicked");
+                } else {
+                    // Upgrading from an older version without `--reopen-ui`: if the UI mutex is
+                    // already held (even if the window is still starting up), do bounded discovery
+                    // retries before deciding whether an old UI was open.
+                    let mutex_held = tokio::task::spawn_blocking(
+                        vkey_win::startup::is_ui_single_instance_held,
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if mutex_held {
+                        should_reopen = true;
+                        for _ in 0..10 {
+                            let found = tokio::task::spawn_blocking(move || {
+                                vkey_win::startup::has_old_ui_window(
+                                    vkey_win::startup::UI_WINDOW_TITLE,
+                                    cutoff_100ns,
+                                )
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if found {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                     }
                 }
-                if attempt < 3 {
-                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+
+                let report = tokio::task::spawn_blocking(move || {
+                    vkey_win::startup::close_old_ui_windows(
+                        vkey_win::startup::UI_WINDOW_TITLE,
+                        cutoff_100ns,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                if report.signaled > 0 || report.failed > 0 {
+                    info!(
+                        signaled = report.signaled,
+                        failed = report.failed,
+                        "attempted WM_CLOSE on lingering previous-version vkey-ui window(s)"
+                    );
+                    should_reopen = true;
+                    for _ in 0..20 {
+                        let still_present = tokio::task::spawn_blocking(move || {
+                            vkey_win::startup::has_old_ui_window(
+                                vkey_win::startup::UI_WINDOW_TITLE,
+                                cutoff_100ns,
+                            ) || vkey_win::startup::is_ui_single_instance_held()
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !still_present {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
             }
+
+            if should_reopen {
+                let mut launched = false;
+                for attempt in 1..=3u32 {
+                    let res = tokio::task::spawn_blocking(spawn_ui_process_after_update).await;
+                    match res {
+                        Ok(Ok(mut child)) => {
+                            // Monitor for up to 12s (> 2x the child's 5s mutex retry window) using
+                            // async sleeps so daemon shutdown can cancel monitoring immediately.
+                            let mut retry_needed = false;
+                            let mut exited_error: Option<Option<i32>> = None;
+                            for _ in 0..120 {
+                                match child.try_wait() {
+                                    Ok(Some(status)) => {
+                                        if status.success() {
+                                            launched = true;
+                                        } else if matches!(status.code(), Some(2) | Some(3)) {
+                                            retry_needed = true;
+                                        } else {
+                                            exited_error = Some(status.code());
+                                        }
+                                        break;
+                                    }
+                                    Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+                                    Err(err) => {
+                                        warn!(%err, attempt, "failed to poll replacement vkey-ui child status");
+                                        launched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !retry_needed {
+                                if let Some(code) = exited_error {
+                                    error!(?code, attempt, "replacement vkey-ui exited with unexpected status");
+                                } else {
+                                    launched = true;
+                                }
+                                break;
+                            }
+                            warn!(
+                                attempt,
+                                "replacement vkey-ui timed out waiting for old UI mutex; retrying"
+                            );
+                            if after_update {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    vkey_win::startup::close_old_ui_windows(
+                                        vkey_win::startup::UI_WINDOW_TITLE,
+                                        cutoff_100ns,
+                                    )
+                                })
+                                .await;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            error!(%err, attempt, "failed to relaunch vkey-ui after update");
+                        }
+                        Err(err) => {
+                            error!(%err, attempt, "relaunch vkey-ui task panicked");
+                        }
+                    }
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                    }
+                }
+                if !launched {
+                    error!("exhausted retries relaunching replacement vkey-ui after update");
+                }
+            }
+
             // Retry cleaning up `vkey.exe.old` in the background once the old UI process has
             // finished exiting, serialized with `update_op_lock` so it can never delete a
             // subsequent update's rollback backup.
-            if let Ok(exe) = std::env::current_exe() {
+            if after_update && let Ok(exe) = std::env::current_exe() {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let Ok(_update_guard) = s.update_op_lock.try_lock() else {
                     return;
@@ -1903,6 +2101,36 @@ where
                 )
                 .await;
                 if outcome.trigger_shutdown {
+                    // Wait until the client drains the IPC reply and closes its end of the pipe
+                    // (EOF) before terminating the daemon; on Windows named pipes, closing the
+                    // server handle immediately after `write_all` can cause `ERROR_BROKEN_PIPE`
+                    // on the client before it finishes reading `RpcResponse::Ok`.
+                    if write_res.is_ok() {
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                        let mut eof_buf = [0u8; 64];
+                        loop {
+                            match tokio::time::timeout_at(
+                                deadline,
+                                tokio::io::AsyncReadExt::read(&mut stream, &mut eof_buf),
+                            )
+                            .await
+                            {
+                                Ok(Ok(0)) => {
+                                    tracing::debug!("IPC client closed stream after shutdown reply");
+                                    break;
+                                }
+                                Ok(Ok(_)) => continue,
+                                Ok(Err(err)) => {
+                                    warn!(%err, "IPC stream error while awaiting client EOF before shutdown");
+                                    break;
+                                }
+                                Err(_) => {
+                                    warn!("timed out waiting for IPC client EOF before daemon shutdown");
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     shared.request_shutdown();
                     break;
                 }
@@ -2911,6 +3139,124 @@ mod tests {
         let outcome = handle_rpc_with_outcome(shared.clone(), RpcRequest::Shutdown).await;
         assert!(matches!(outcome.response, RpcResponse::Ok { .. }));
         assert!(outcome.trigger_shutdown);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stream_waits_for_client_eof_before_signaling_shutdown() {
+        let dir = test_temp_dir("shutdown-eof");
+        let shared = make_test_shared(&dir);
+        let token = shared.ipc_token.clone();
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(handle_authenticated_stream(server, shared.clone()));
+
+        let client_nonce = "client-nonce-eof-test";
+        write_ipc_async(
+            &mut client,
+            &IpcRequestEnvelope::Challenge {
+                client_nonce: client_nonce.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let Some(IpcResponseEnvelope::ChallengeResponse { server_nonce, .. }) =
+            read_ipc_async::<_, IpcResponseEnvelope>(&mut client)
+                .await
+                .unwrap()
+        else {
+            panic!("expected challenge response");
+        };
+        let req_json = serde_json::to_string(&RpcRequest::Shutdown).unwrap();
+        let proof = vkey_ipc::compute_client_proof(&token, client_nonce, &server_nonce, &req_json);
+        write_ipc_async(
+            &mut client,
+            &IpcRequestEnvelope::Call {
+                client_proof: proof,
+                request_json: vkey_ipc::SecretString(req_json),
+            },
+        )
+        .await
+        .unwrap();
+
+        let Some(IpcResponseEnvelope::Response {
+            response: RpcResponse::Ok { .. },
+        }) = read_ipc_async::<_, IpcResponseEnvelope>(&mut client)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Ok response");
+        };
+
+        // While client keeps the stream open, daemon must hold off signaling shutdown briefly.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!shared.shutdown_signaled.load(Ordering::SeqCst));
+
+        // Dropping client sends EOF; server immediately finishes and signals shutdown.
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("server task should exit promptly after client EOF")
+            .unwrap();
+        assert!(shared.shutdown_signaled.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stream_times_out_if_client_never_closes() {
+        let dir = test_temp_dir("shutdown-eof-timeout");
+        let shared = make_test_shared(&dir);
+        let token = shared.ipc_token.clone();
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(handle_authenticated_stream(server, shared.clone()));
+
+        let client_nonce = "client-nonce-timeout-test";
+        write_ipc_async(
+            &mut client,
+            &IpcRequestEnvelope::Challenge {
+                client_nonce: client_nonce.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let Some(IpcResponseEnvelope::ChallengeResponse { server_nonce, .. }) =
+            read_ipc_async::<_, IpcResponseEnvelope>(&mut client)
+                .await
+                .unwrap()
+        else {
+            panic!("expected challenge response");
+        };
+        let req_json = serde_json::to_string(&RpcRequest::Shutdown).unwrap();
+        let proof = vkey_ipc::compute_client_proof(&token, client_nonce, &server_nonce, &req_json);
+        write_ipc_async(
+            &mut client,
+            &IpcRequestEnvelope::Call {
+                client_proof: proof,
+                request_json: vkey_ipc::SecretString(req_json),
+            },
+        )
+        .await
+        .unwrap();
+
+        let Some(IpcResponseEnvelope::Response {
+            response: RpcResponse::Ok { .. },
+        }) = read_ipc_async::<_, IpcResponseEnvelope>(&mut client)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Ok response");
+        };
+
+        // Keep `client` alive past the 1500ms drain timeout; server must still signal shutdown.
+        tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("server task should not hang when client never closes")
+            .unwrap();
+        assert!(shared.shutdown_signaled.load(Ordering::SeqCst));
+        drop(client);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

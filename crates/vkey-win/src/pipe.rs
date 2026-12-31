@@ -26,6 +26,24 @@ pub fn is_openssh_agent_service_running() -> bool {
     }
 }
 
+/// Verifies that the server process hosting an already-connected Windows Named Pipe handle
+/// matches `expected_exe` (or `<expected_exe>.old`). Prevents cross-directory IPC shutdowns.
+#[cfg(windows)]
+pub fn pipe_server_matches_executable(
+    pipe_file: &std::fs::File,
+    expected_exe: &std::path::Path,
+) -> Result<bool, WinError> {
+    win_impl::pipe_server_matches_executable_win(pipe_file, expected_exe)
+}
+
+#[cfg(not(windows))]
+pub fn pipe_server_matches_executable(
+    _pipe_file: &std::fs::File,
+    _expected_exe: &std::path::Path,
+) -> Result<bool, WinError> {
+    Ok(true)
+}
+
 #[cfg(windows)]
 pub use win_impl::create_user_only_pipe_server;
 
@@ -159,5 +177,24 @@ mod win_impl {
             let _ = CloseServiceHandle(scm);
             running
         }
+    }
+
+    pub fn pipe_server_matches_executable_win(
+        pipe_file: &std::fs::File,
+        expected_exe: &std::path::Path,
+    ) -> Result<bool, WinError> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+        let mut server_pid: u32 = 0;
+        let handle = HANDLE(pipe_file.as_raw_handle());
+        unsafe {
+            GetNamedPipeServerProcessId(handle, &mut server_pid)
+                .map_err(|e| WinError::Api(format!("GetNamedPipeServerProcessId: {e}")))?;
+        }
+        Ok(crate::startup::process_pid_matches_install_exe(
+            server_pid,
+            expected_exe,
+        ))
     }
 }

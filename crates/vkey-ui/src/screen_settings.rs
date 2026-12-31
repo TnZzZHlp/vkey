@@ -2,15 +2,14 @@
 
 use crate::components::{
     avatar_circle, brand_badge, card, destructive_btn_opt, divider_h, divider_v, feedback_banner,
-    icon_btn, icon_btn_opt, secondary_btn, secondary_btn_opt, status_dot, sync_status_pill,
-    toggle_switch,
+    icon_btn_opt, secondary_btn, secondary_btn_opt, status_dot, sync_status_pill, toggle_switch,
 };
 use crate::icons::{self, ic};
 use crate::theme::{
     BODY_SM, GUTTER_LG, GUTTER_MD, GUTTER_SM, GUTTER_XS, HEADLINE_MD, LABEL_LG, LABEL_SM, MONO_SM,
     Palette, R_DEFAULT, R_FULL, R_SM, TITLE_MD,
 };
-use crate::{AsyncRpcKind, Screen, UiState};
+use crate::{AsyncRpcKind, UiState};
 use rune::tok::motion;
 use rune::{El, ScrollSpec, col, el, row, text};
 use vkey_core::{LockTimeout, ThemeMode};
@@ -39,7 +38,8 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn view_settings(s: &UiState, p: &Palette) -> El {
-    let any_busy = s.busy_label.is_some();
+    let update_handoff = s.is_update_handoff_active();
+    let any_busy = s.busy_label.is_some() || update_handoff;
     let daemon_disconnected = s.status.is_none();
     let rpc_disabled = any_busy || daemon_disconnected;
     let sync_busy = s.is_busy_with(AsyncRpcKind::Sync);
@@ -50,19 +50,13 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
     let left_hdr = row()
         .gap(GUTTER_MD)
         .center_y()
-        .child(secondary_btn(
+        .child(secondary_btn_opt(
             "btn-back-vault",
             "返回密码库",
             Some(&icons::ARROW_BACK),
+            update_handoff,
             p,
-            |st: &mut UiState| {
-                let target = if st.verify_active_session() {
-                    Screen::Vault
-                } else {
-                    Screen::Unlock
-                };
-                st.navigate_to(target);
-            },
+            UiState::return_from_settings,
         ))
         .child(divider_v(p, 20.0))
         .child(
@@ -89,10 +83,11 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
             p,
             UiState::do_sync,
         ))
-        .child(icon_btn(
+        .child(icon_btn_opt(
             "set-lock",
             "锁定保险库",
             &icons::LOCK,
+            update_handoff,
             p,
             UiState::do_lock,
         ));
@@ -584,7 +579,13 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                         ))
                         .child(secondary_btn_opt(
                             "btn-apply-update",
-                            if apply_busy { "更新中…" } else { "应用更新" },
+                            if s.pending_quit || s.update_handoff_confirming.is_some() {
+                                "正在重启…"
+                            } else if apply_busy {
+                                "更新中…"
+                            } else {
+                                "应用更新"
+                            },
                             None,
                             rpc_disabled || !can_apply_update,
                             p,

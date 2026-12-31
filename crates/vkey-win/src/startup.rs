@@ -129,90 +129,238 @@ fn normalize_win_path_str(raw: &str) -> String {
     stripped.to_lowercase()
 }
 
-/// Locates an existing top-level UI window whose title matches `window_title` AND whose owning
-/// process matches the current executable path, restores it asynchronously if minimized, and
-/// brings it to the foreground (falling back to taskbar flashing if foreground lock applies).
-pub fn focus_existing_ui_window(window_title: &str) -> FocusOutcome {
+/// Outcome of attempting to post `WM_CLOSE` to pre-existing UI windows during update handoff.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CloseWindowsReport {
+    /// Number of verified pre-existing UI windows to which `WM_CLOSE` was successfully posted.
+    pub signaled: usize,
+    /// Number of verified pre-existing UI windows for which `PostMessageW` failed.
+    pub failed: usize,
+}
+
+/// Returns `true` if the per-user UI single-instance mutex for the current executable path is
+/// currently held by another process (without keeping the mutex locked).
+pub fn is_ui_single_instance_held() -> bool {
+    match try_acquire_ui_single_instance() {
+        Ok(Some(_guard)) => false,
+        Ok(None) => true,
+        Err(err) => {
+            warn!(%err, "failed to probe UI single-instance mutex");
+            false
+        }
+    }
+}
+
+/// Returns the current process creation timestamp in Windows FILETIME 100ns ticks (or `0` on
+/// non-Windows platforms). Used as a strict upper bound so update handoff never targets UI
+/// processes spawned after the replacement daemon started.
+pub fn current_process_creation_time() -> u64 {
     #[cfg(windows)]
     {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::OsStringExt;
-        use windows::Win32::Foundation::{
-            BOOL, CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError, HWND, LPARAM,
-        };
-        use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx,
-            GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-            IsIconic, IsWindow, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync,
-        };
-        use windows::core::PWSTR;
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
-        fn query_process_image_path(proc_handle: windows::Win32::Foundation::HANDLE) -> Option<OsString> {
-            const MAX_UTF16_LEN: usize = 32_768;
-            let mut cap: usize = 1024;
-            loop {
-                let mut buf = vec![0u16; cap];
-                let mut len = buf.len() as u32;
-                let res = unsafe {
-                    QueryFullProcessImageNameW(
-                        proc_handle,
-                        PROCESS_NAME_WIN32,
-                        PWSTR(buf.as_mut_ptr()),
-                        &mut len,
-                    )
-                };
-                if res.is_ok() {
-                    if len == 0 {
-                        return None;
-                    }
-                    return Some(OsString::from_wide(&buf[..len as usize]));
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+            .is_ok()
+        };
+        if ok {
+            ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64)
+        } else {
+            warn!("GetProcessTimes(GetCurrentProcess) failed during update handoff");
+            0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Returns `true` if a candidate process executable belongs to a pre-existing UI instance from
+/// before an in-place update:
+/// - Always matches `<current_exe>.old` (renamed backup of the previous binary).
+/// - Also matches `<current_exe>` if and only if the process was created at or before
+///   `cutoff_100ns` (handling Windows cases where `QueryFullProcessImageNameW` still reports
+///   the original path after rename, while strictly excluding any new UI spawned after handoff).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn exe_matches_handoff_target(
+    candidate_exe: &Path,
+    current_exe: &Path,
+    candidate_created_100ns: u64,
+    cutoff_100ns: u64,
+) -> bool {
+    let cand = canonical_win_path_key(candidate_exe);
+    let old_exe = old_executable_path(current_exe);
+    if cand == canonical_win_path_key(&old_exe) {
+        return true;
+    }
+    if cand == canonical_win_path_key(current_exe) {
+        return candidate_created_100ns > 0
+            && cutoff_100ns > 0
+            && candidate_created_100ns <= cutoff_100ns;
+    }
+    false
+}
+
+#[cfg(windows)]
+mod win_ui_window {
+    use super::{canonical_win_path_key, exe_matches_handoff_target};
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
+    use tracing::{debug, warn};
+    use windows::Win32::Foundation::{
+        BOOL, CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GetLastError, HWND, LPARAM,
+    };
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    };
+    use windows::core::PWSTR;
+
+    pub(super) enum TargetMatcher<'a> {
+        ExactNorm(&'a str),
+        HandoffPreexisting {
+            current_exe: &'a Path,
+            cutoff_100ns: u64,
+            self_pid: u32,
+        },
+    }
+
+    fn query_process_image_path(
+        proc_handle: windows::Win32::Foundation::HANDLE,
+    ) -> Option<OsString> {
+        const MAX_UTF16_LEN: usize = 32_768;
+        let mut cap: usize = 1024;
+        loop {
+            let mut buf = vec![0u16; cap];
+            let mut len = buf.len() as u32;
+            let res = unsafe {
+                QueryFullProcessImageNameW(
+                    proc_handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+            };
+            if res.is_ok() {
+                if len == 0 {
+                    return None;
                 }
-                let err = unsafe { GetLastError() };
-                if err == ERROR_INSUFFICIENT_BUFFER && cap < MAX_UTF16_LEN {
-                    cap = (cap * 2).min(MAX_UTF16_LEN);
-                    continue;
+                return Some(OsString::from_wide(&buf[..len as usize]));
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_INSUFFICIENT_BUFFER && cap < MAX_UTF16_LEN {
+                cap = (cap * 2).min(MAX_UTF16_LEN);
+                continue;
+            }
+            debug!(?err, "QueryFullProcessImageNameW failed");
+            return None;
+        }
+    }
+
+    fn query_process_creation_time(proc_handle: windows::Win32::Foundation::HANDLE) -> u64 {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                proc_handle,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+            .is_ok()
+        };
+        if ok {
+            ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64)
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn process_matches(pid: u32, matcher: &TargetMatcher<'_>) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if let TargetMatcher::HandoffPreexisting { self_pid, .. } = matcher
+            && pid == *self_pid
+        {
+            return false;
+        }
+        unsafe {
+            let proc_handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(h) => h,
+                Err(err) => {
+                    debug!(pid, %err, "OpenProcess failed while inspecting candidate UI window");
+                    return false;
                 }
-                return None;
+            };
+            let image = query_process_image_path(proc_handle);
+            let created_100ns = match matcher {
+                TargetMatcher::HandoffPreexisting { .. } => query_process_creation_time(proc_handle),
+                TargetMatcher::ExactNorm(_) => 0,
+            };
+            let _ = CloseHandle(proc_handle);
+            let Some(path) = image else {
+                return false;
+            };
+            match matcher {
+                TargetMatcher::ExactNorm(expected_norm) => {
+                    canonical_win_path_key(Path::new(&path)) == *expected_norm
+                }
+                TargetMatcher::HandoffPreexisting {
+                    current_exe,
+                    cutoff_100ns,
+                    ..
+                } => exe_matches_handoff_target(
+                    &PathBuf::from(&path),
+                    current_exe,
+                    created_100ns,
+                    *cutoff_100ns,
+                ),
             }
         }
+    }
 
-        fn process_exe_matches(pid: u32, expected_norm: &str) -> bool {
-            if pid == 0 {
+    pub(super) fn window_matches(hwnd: HWND, matcher: &TargetMatcher<'_>) -> bool {
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
                 return false;
             }
-            unsafe {
-                let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                else {
-                    return false;
-                };
-                let image = query_process_image_path(proc_handle);
-                let _ = CloseHandle(proc_handle);
-                let Some(path) = image else {
-                    return false;
-                };
-                canonical_win_path_key(Path::new(&path)) == expected_norm
-            }
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            process_matches(pid, matcher)
         }
+    }
 
-        fn window_belongs_to_expected_exe(hwnd: HWND, expected_norm: &str) -> bool {
-            unsafe {
-                if !IsWindow(hwnd).as_bool() {
-                    return false;
-                }
-                let mut pid: u32 = 0;
-                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                process_exe_matches(pid, expected_norm)
-            }
-        }
-
+    pub(super) fn find_windows(
+        window_title: &str,
+        matcher: &TargetMatcher<'_>,
+        first_only: bool,
+    ) -> Vec<HWND> {
         struct SearchCtx<'a> {
             expected_title: &'a str,
-            expected_exe_norm: &'a str,
-            found: Option<HWND>,
+            matcher: &'a TargetMatcher<'a>,
+            first_only: bool,
+            stopped_early: bool,
+            found: Vec<HWND>,
         }
 
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -232,33 +380,142 @@ pub fn focus_existing_ui_window(window_title: &str) -> FocusOutcome {
                     return BOOL(1);
                 }
 
-                if window_belongs_to_expected_exe(hwnd, ctx.expected_exe_norm) {
-                    ctx.found = Some(hwnd);
-                    return BOOL(0); // stop enumeration
+                if window_matches(hwnd, ctx.matcher) {
+                    ctx.found.push(hwnd);
+                    if ctx.first_only {
+                        ctx.stopped_early = true;
+                        return BOOL(0); // intentional stop
+                    }
                 }
                 BOOL(1)
             }
         }
 
+        let mut ctx = SearchCtx {
+            expected_title: window_title,
+            matcher,
+            first_only,
+            stopped_early: false,
+            found: Vec::new(),
+        };
+        let enum_res = unsafe {
+            EnumWindows(
+                Some(enum_cb),
+                LPARAM((&mut ctx as *mut SearchCtx<'_>) as isize),
+            )
+        };
+        if let Err(err) = enum_res
+            && !ctx.stopped_early
+        {
+            warn!(%err, "EnumWindows failed while searching for vkey-ui window");
+        }
+        ctx.found
+    }
+}
+
+/// Returns `true` if `pid` resolves to `expected_exe` or `<expected_exe>.old`.
+#[cfg(windows)]
+pub(crate) fn process_pid_matches_install_exe(pid: u32, expected_exe: &Path) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let old_exe = old_executable_path(expected_exe);
+    let expected_norm = canonical_win_path_key(expected_exe);
+    let old_norm = canonical_win_path_key(&old_exe);
+    let matcher_cur = win_ui_window::TargetMatcher::ExactNorm(&expected_norm);
+    let matcher_old = win_ui_window::TargetMatcher::ExactNorm(&old_norm);
+    win_ui_window::process_matches(pid, &matcher_cur)
+        || win_ui_window::process_matches(pid, &matcher_old)
+}
+
+/// Returns `true` if any top-level UI window matching `window_title` is still owned by a
+/// pre-existing `vkey-ui` process (either `vkey.exe.old` or a `vkey.exe` created at or before
+/// `cutoff_100ns`).
+pub fn has_old_ui_window(window_title: &str, cutoff_100ns: u64) -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(current_exe) = std::env::current_exe() else {
+            return false;
+        };
+        let matcher = win_ui_window::TargetMatcher::HandoffPreexisting {
+            current_exe: &current_exe,
+            cutoff_100ns,
+            self_pid: std::process::id(),
+        };
+        !win_ui_window::find_windows(window_title, &matcher, true).is_empty()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window_title, cutoff_100ns);
+        false
+    }
+}
+
+/// Posts `WM_CLOSE` to any lingering top-level UI windows whose title matches `window_title`
+/// AND whose owning process is a verified pre-existing `vkey-ui` instance (`vkey.exe.old`, or
+/// `vkey.exe` created at or before `cutoff_100ns`, never targeting newly spawned UI windows).
+pub fn close_old_ui_windows(window_title: &str, cutoff_100ns: u64) -> CloseWindowsReport {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+        let Ok(current_exe) = std::env::current_exe() else {
+            return CloseWindowsReport::default();
+        };
+        let matcher = win_ui_window::TargetMatcher::HandoffPreexisting {
+            current_exe: &current_exe,
+            cutoff_100ns,
+            self_pid: std::process::id(),
+        };
+        let windows = win_ui_window::find_windows(window_title, &matcher, false);
+        let mut report = CloseWindowsReport::default();
+        for hwnd in windows {
+            if !win_ui_window::window_matches(hwnd, &matcher) {
+                continue;
+            }
+            match unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+                Ok(()) => report.signaled += 1,
+                Err(err) => {
+                    warn!(%err, "PostMessageW(WM_CLOSE) failed for previous-version vkey-ui window");
+                    report.failed += 1;
+                }
+            }
+        }
+        report
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window_title, cutoff_100ns);
+        CloseWindowsReport::default()
+    }
+}
+
+/// Locates an existing top-level UI window whose title matches `window_title` AND whose owning
+/// process matches the current executable path, restores it asynchronously if minimized, and
+/// brings it to the foreground (falling back to taskbar flashing if foreground lock applies).
+pub fn focus_existing_ui_window(window_title: &str) -> FocusOutcome {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetForegroundWindow, IsIconic,
+            SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync,
+        };
+
         let Ok(current_exe) = std::env::current_exe() else {
             return FocusOutcome::NotFound;
         };
         let expected_exe_norm = canonical_win_path_key(&current_exe);
-        let mut ctx = SearchCtx {
-            expected_title: window_title,
-            expected_exe_norm: &expected_exe_norm,
-            found: None,
+        let matcher = win_ui_window::TargetMatcher::ExactNorm(&expected_exe_norm);
+        let Some(hwnd) = win_ui_window::find_windows(window_title, &matcher, true)
+            .into_iter()
+            .next()
+        else {
+            return FocusOutcome::NotFound;
         };
 
         unsafe {
-            let _ = EnumWindows(
-                Some(enum_cb),
-                LPARAM((&mut ctx as *mut SearchCtx<'_>) as isize),
-            );
-            let Some(hwnd) = ctx.found else {
-                return FocusOutcome::NotFound;
-            };
-            if !window_belongs_to_expected_exe(hwnd, &expected_exe_norm) {
+            if !win_ui_window::window_matches(hwnd, &matcher) {
                 return FocusOutcome::NotFound;
             }
             let cmd = if IsIconic(hwnd).as_bool() {
@@ -273,7 +530,7 @@ pub fn focus_existing_ui_window(window_title: &str) -> FocusOutcome {
             }
             // Re-verify the window is still alive and owned by vkey before reporting
             // FoundButNotForeground so a mid-teardown HWND returns NotFound instead.
-            if !window_belongs_to_expected_exe(hwnd, &expected_exe_norm) {
+            if !win_ui_window::window_matches(hwnd, &matcher) {
                 return FocusOutcome::NotFound;
             }
             let info = FLASHWINFO {
@@ -691,5 +948,30 @@ mod tests {
         assert!(a.starts_with("Local\\vkey-ui-mutex-"));
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn exe_matches_handoff_target_handles_old_and_preexisting_current_exe() {
+        let cur = Path::new(r"C:\Users\Alice\AppData\Local\vkey\vkey.exe");
+        let old = Path::new(r"c:\users\alice\appdata\local\vkey\VKEY.EXE.OLD");
+        let old_ext = Path::new(r"\\?\C:\Users\Alice\AppData\Local\vkey\vkey.exe.old");
+        let other = Path::new(r"C:\Portable\vkey.exe");
+        let other_old = Path::new(r"C:\Portable\vkey.exe.old");
+        let cutoff = 1_000_000u64;
+
+        // Always matches `.old` backup regardless of timestamp.
+        assert!(exe_matches_handoff_target(old, cur, 0, cutoff));
+        assert!(exe_matches_handoff_target(old_ext, cur, cutoff + 50, cutoff));
+
+        // Matches `current_exe` ONLY when created at or before the replacement daemon cutoff.
+        assert!(exe_matches_handoff_target(cur, cur, cutoff - 1, cutoff));
+        assert!(exe_matches_handoff_target(cur, cur, cutoff, cutoff));
+        assert!(!exe_matches_handoff_target(cur, cur, cutoff + 1, cutoff));
+        assert!(!exe_matches_handoff_target(cur, cur, 0, cutoff));
+        assert!(!exe_matches_handoff_target(cur, cur, cutoff - 1, 0));
+
+        // Never matches another installation directory.
+        assert!(!exe_matches_handoff_target(other, cur, cutoff - 1, cutoff));
+        assert!(!exe_matches_handoff_target(other_old, cur, cutoff - 1, cutoff));
     }
 }
