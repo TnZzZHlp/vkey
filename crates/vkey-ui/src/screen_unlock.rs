@@ -449,6 +449,16 @@ pub fn view_unlock(s: &UiState, p: &Palette) -> El {
         UiState::do_login,
     ));
 
+    if let Some(daemon_ver) = &s.daemon_version_mismatch {
+        form = form.child(feedback_banner(
+            "unlock-version-mismatch",
+            true,
+            crate::format_version_mismatch_banner(daemon_ver),
+            p,
+            |st: &mut UiState| st.dismiss_version_mismatch(),
+        ));
+    }
+
     if let Some((is_err, msg)) = &s.banner {
         form = form.child(feedback_banner(
             "unlock-feedback",

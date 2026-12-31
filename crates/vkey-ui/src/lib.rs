@@ -19,6 +19,14 @@ use vkey_win::pipe::current_user_sid;
 use zeroize::Zeroizing;
 
 const COPY_TOAST_TTL: Duration = Duration::from_secs(3);
+pub(crate) const UI_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/vkey-icon.png");
+
+pub(crate) fn format_version_mismatch_banner(daemon_version: &str) -> String {
+    format!(
+        "界面版本 (v{UI_VERSION}) 与后台服务版本 (v{daemon_version}) 不一致，请从系统托盘完全退出 VKey 后重新启动"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelativeSyncTime {
@@ -44,6 +52,7 @@ pub(crate) enum AsyncRpcKind {
     Sync,
     CheckUpdate,
     ApplyUpdate,
+    BackgroundStatus,
 }
 
 struct AsyncRpcEvent {
@@ -204,8 +213,16 @@ pub struct UiState {
     pub(crate) editing_account: bool,
     pub(crate) confirm_clear_cache: bool,
     pub(crate) confirm_logout: bool,
-    /// `(is_error, message)`
+    /// `(is_error, message)` transient feedback banner.
     pub(crate) banner: Option<(bool, String)>,
+    /// Independent typed mismatch state when `DaemonStatus::update.current_version != UI_VERSION`.
+    /// Rendered separately from `banner` so transient notifications can never mask it.
+    pub(crate) daemon_version_mismatch: Option<String>,
+    /// Tracks a daemon version mismatch the user explicitly dismissed so it doesn't pop back
+    /// on every status refresh unless the daemon version changes again.
+    pub(crate) dismissed_mismatch_version: Option<String>,
+    /// Last observed daemon version string for watchdog redraw detection across all screens.
+    pub(crate) last_observed_daemon_version: Option<String>,
     /// Tracks whether the most recent sync attempt failed (shown inside the top status pill).
     pub(crate) last_sync_error: bool,
     /// Last `DaemonStatus::sync_revision` observed from daemon (used to clear stale UI errors after tray sync).
@@ -218,7 +235,12 @@ pub struct UiState {
     /// Non-empty while a background RPC (Argon2id login, Windows Hello, Sync, Update) is in flight.
     pub(crate) busy_label: Option<&'static str>,
     pub(crate) busy_kind: Option<AsyncRpcKind>,
+    pub(crate) bg_status_in_flight: bool,
+    pub(crate) pending_quit: bool,
     pub(crate) rpc_generation: u64,
+    /// Separate generation counter for `ApplyUpdate` so vault lock / `wipe_vault_view()` during
+    /// daemon update handoff never discards the committed update completion response.
+    pub(crate) update_rpc_generation: u64,
     rpc_tx: Sender<AsyncRpcEvent>,
     rpc_rx: Receiver<AsyncRpcEvent>,
     waker: Option<Waker>,
@@ -260,13 +282,19 @@ impl Default for UiState {
             confirm_clear_cache: false,
             confirm_logout: false,
             banner: None,
+            daemon_version_mismatch: None,
+            dismissed_mismatch_version: None,
+            last_observed_daemon_version: None,
             last_sync_error: false,
             last_seen_sync_revision: 0,
             pending_sync_base_revision: 0,
             last_sync_display_key: None,
             busy_label: None,
             busy_kind: None,
+            bg_status_in_flight: false,
+            pending_quit: false,
             rpc_generation: 0,
+            update_rpc_generation: 0,
             rpc_tx,
             rpc_rx,
             waker: None,
@@ -292,8 +320,18 @@ impl UiState {
 
     pub(crate) fn invalidate_in_flight_rpcs(&mut self) {
         self.rpc_generation = self.rpc_generation.wrapping_add(1);
-        self.busy_label = None;
-        self.busy_kind = None;
+        // Preserve in-flight `ApplyUpdate` busy state across vault lock / `wipe_vault_view()`
+        // so another RPC cannot launch while update handoff is completing.
+        if self.busy_kind != Some(AsyncRpcKind::ApplyUpdate) {
+            self.busy_label = None;
+            self.busy_kind = None;
+        }
+    }
+
+    pub(crate) fn dismiss_version_mismatch(&mut self) {
+        if let Some(ver) = self.daemon_version_mismatch.take() {
+            self.dismissed_mismatch_version = Some(ver);
+        }
     }
 
     pub(crate) fn set_server_url(&mut self, url: &str) {
@@ -416,6 +454,16 @@ impl UiState {
             {
                 self.banner = None;
             }
+        }
+        let daemon_ver = st.update.current_version.trim().trim_start_matches('v');
+        if !daemon_ver.is_empty() && daemon_ver != UI_VERSION {
+            if self.dismissed_mismatch_version.as_deref() != Some(daemon_ver) {
+                self.daemon_version_mismatch = Some(daemon_ver.to_string());
+                self.dismissed_mismatch_version = None;
+            }
+        } else {
+            self.daemon_version_mismatch = None;
+            self.dismissed_mismatch_version = None;
         }
         self.status = Some(st);
     }
@@ -700,8 +748,13 @@ impl UiState {
             }
             return;
         };
-        self.rpc_generation = self.rpc_generation.wrapping_add(1);
-        let generation = self.rpc_generation;
+        let generation = if kind == AsyncRpcKind::ApplyUpdate {
+            self.update_rpc_generation = self.update_rpc_generation.wrapping_add(1);
+            self.update_rpc_generation
+        } else {
+            self.rpc_generation = self.rpc_generation.wrapping_add(1);
+            self.rpc_generation
+        };
         self.busy_label = Some(busy_label);
         self.busy_kind = Some(kind);
         let tx = self.rpc_tx.clone();
@@ -726,18 +779,64 @@ impl UiState {
         });
     }
 
+    fn spawn_background_status_poll(&mut self) {
+        if self.bg_status_in_flight {
+            return;
+        }
+        let Some(pipe) = self.ctl_pipe.clone() else {
+            return;
+        };
+        self.bg_status_in_flight = true;
+        let tx = self.rpc_tx.clone();
+        let waker = self.waker.clone();
+        let token_path = self.ipc_token_path.clone();
+        std::thread::spawn(move || {
+            let result = std::fs::read_to_string(&token_path)
+                .map(Zeroizing::new)
+                .map_err(|e| e.to_string())
+                .and_then(|token| {
+                    send_ctl_request(&pipe, token.trim(), RpcRequest::Status)
+                        .map_err(|e| e.to_string())
+                });
+            let _ = tx.send(AsyncRpcEvent {
+                generation: 0,
+                kind: AsyncRpcKind::BackgroundStatus,
+                result,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     fn handle_async_rpc_event(&mut self, ev: AsyncRpcEvent) {
+        if ev.kind == AsyncRpcKind::BackgroundStatus {
+            self.bg_status_in_flight = false;
+            if let Ok(RpcResponse::Status(st)) = ev.result {
+                self.apply_daemon_status(st);
+            }
+            return;
+        }
         // Re-check login identity before processing in-flight Login responses
         // so direct edits to email_input before the next watchdog tick invalidate stale responses.
         if ev.kind == AsyncRpcKind::Login {
             self.invalidate_pending_login_if_identity_changed();
         }
         // Discard stale responses from RPCs invalidated by lock, logout, or identity change.
-        if ev.generation != self.rpc_generation {
+        // `ApplyUpdate` uses its own generation counter so daemon vault locking during update
+        // handoff never discards the committed update completion response.
+        let expected_gen = if ev.kind == AsyncRpcKind::ApplyUpdate {
+            self.update_rpc_generation
+        } else {
+            self.rpc_generation
+        };
+        if ev.generation != expected_gen {
             return;
         }
-        self.busy_label = None;
-        self.busy_kind = None;
+        if self.busy_kind == Some(ev.kind) {
+            self.busy_label = None;
+            self.busy_kind = None;
+        }
         match ev.kind {
             AsyncRpcKind::Login => match ev.result {
                 Ok(RpcResponse::Ok { message }) => {
@@ -836,12 +935,16 @@ impl UiState {
                 _ => {}
             },
             AsyncRpcKind::ApplyUpdate => match ev.result {
-                Ok(RpcResponse::Ok { message }) => self.banner = Some((false, message)),
+                Ok(RpcResponse::Ok { message }) => {
+                    self.banner = Some((false, message));
+                    self.pending_quit = true;
+                }
                 Ok(RpcResponse::Error { message }) | Err(message) => {
                     self.banner = Some((true, message));
                 }
                 _ => {}
             },
+            AsyncRpcKind::BackgroundStatus => {}
         }
     }
 
@@ -1061,8 +1164,12 @@ pub(crate) fn format_last_sync(last_sync_at: u64, now_secs: u64) -> String {
     }
 }
 
-pub(crate) fn poll_session_watchdog(s: &mut UiState, _now: f64, _tx: &mut Tx) -> bool {
-    poll_session_watchdog_at(s, current_unix_secs())
+pub(crate) fn poll_session_watchdog(s: &mut UiState, _now: f64, tx: &mut Tx) -> bool {
+    let dirty = poll_session_watchdog_at(s, current_unix_secs());
+    if s.pending_quit {
+        tx.quit();
+    }
+    dirty
 }
 
 pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
@@ -1109,11 +1216,13 @@ pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
     // external cache clears are reflected on the very same watchdog tick.
     let has_live_session =
         s.active_session_id.is_some() || s.selected_detail.is_some() || !s.items.is_empty();
-    if has_live_session
-        && s.last_session_check.elapsed() >= Duration::from_secs(2)
-        && !s.verify_active_session()
-    {
-        dirty = true;
+    if has_live_session {
+        if s.last_session_check.elapsed() >= Duration::from_secs(2) && !s.verify_active_session() {
+            dirty = true;
+        }
+    } else if s.last_session_check.elapsed() >= Duration::from_secs(5) {
+        s.last_session_check = Instant::now();
+        s.spawn_background_status_poll();
     }
 
     // Refresh sync badge whenever timestamp, relative bucket, failure state, or revision changes.
@@ -1123,6 +1232,16 @@ pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
             s.last_sync_display_key = Some(next_key);
             dirty = true;
         }
+    }
+
+    // Ensure daemon version / mismatch changes always trigger a redraw on every screen.
+    let observed_ver = s
+        .status
+        .as_ref()
+        .map(|st| st.update.current_version.trim().to_string());
+    if s.last_observed_daemon_version != observed_ver {
+        s.last_observed_daemon_version = observed_ver;
+        dirty = true;
     }
 
     dirty
@@ -1188,6 +1307,9 @@ pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> 
 
 /// Launches the on-demand Rune GPU window; returns (and terminates `vkey-ui`) when the window closes.
 pub fn run() {
+    if let Err(err) = rune::set_app_icon(APP_ICON_PNG) {
+        tracing::warn!(%err, "failed to set window/taskbar app icon");
+    }
     let mut spec = AppSpec::<UiState>::new(
         vkey_win::startup::UI_WINDOW_TITLE,
         (1040.0, 680.0),
@@ -1294,13 +1416,19 @@ mod tests {
             confirm_clear_cache: false,
             confirm_logout: false,
             banner: None,
+            daemon_version_mismatch: None,
+            dismissed_mismatch_version: None,
+            last_observed_daemon_version: None,
             last_sync_error: false,
             last_seen_sync_revision: 0,
             pending_sync_base_revision: 0,
             last_sync_display_key: None,
             busy_label: None,
             busy_kind: None,
+            bg_status_in_flight: false,
+            pending_quit: false,
             rpc_generation: 0,
+            update_rpc_generation: 0,
             rpc_tx,
             rpc_rx,
             waker: None,
@@ -1860,7 +1988,7 @@ mod tests {
             has_dpapi_wrapped_key: false,
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
-                current_version: "0.2.0".into(),
+                current_version: UI_VERSION.into(),
                 available_version: None,
                 release_notes: None,
                 ready_to_apply: false,
@@ -2203,7 +2331,7 @@ mod tests {
                         has_dpapi_wrapped_key: false,
                         session_monitor_active: true,
                         update: vkey_ipc::UpdateInfo {
-                            current_version: "0.2.0".into(),
+                            current_version: UI_VERSION.into(),
                             available_version: None,
                             release_notes: None,
                             ready_to_apply: false,
@@ -2256,5 +2384,147 @@ mod tests {
             st.sync_pill_content_at(&p, synced_ts),
             ("上次同步 刚刚".to_string(), p.secondary)
         );
+    }
+
+    #[test]
+    fn apply_update_ok_marks_ui_for_clean_quit() {
+        let mut st = sample_state(Screen::Settings);
+        st.busy_label = Some("正在下载并验证更新…");
+        st.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let update_gen = st.update_rpc_generation;
+
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Ok {
+                message: "更新已验证并替换，正在重启 vkey-daemon".into(),
+            }),
+        });
+
+        assert!(st.pending_quit);
+        assert!(matches!(st.banner, Some((false, _))));
+    }
+
+    #[test]
+    fn apply_update_response_survives_session_invalidation_wipe() {
+        let mut st = sample_state(Screen::Settings);
+        st.active_session_id = Some(42);
+        st.update_rpc_generation = 7;
+        st.busy_label = Some("正在下载并验证更新…");
+        st.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+
+        // Daemon locks vault during update handoff, triggering wipe_vault_view() before
+        // ApplyUpdate Ok is processed by the UI. Busy state must be preserved for ApplyUpdate.
+        st.wipe_vault_view();
+        assert_eq!(st.busy_kind, Some(AsyncRpcKind::ApplyUpdate));
+        assert!(st.busy_label.is_some());
+
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: 7,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Ok {
+                message: "更新已验证并替换，正在重启 vkey-daemon".into(),
+            }),
+        });
+
+        assert!(st.pending_quit);
+        assert!(st.busy_kind.is_none());
+        assert!(st.busy_label.is_none());
+    }
+
+    #[test]
+    fn apply_update_error_keeps_ui_open() {
+        let mut st = sample_state(Screen::Settings);
+        st.busy_label = Some("正在下载并验证更新…");
+        st.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let update_gen = st.update_rpc_generation;
+
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Error {
+                message: "验签失败".into(),
+            }),
+        });
+
+        assert!(!st.pending_quit);
+        assert_eq!(st.banner, Some((true, "验签失败".into())));
+    }
+
+    #[test]
+    fn daemon_version_mismatch_is_independent_of_banner_and_triggers_watchdog_redraw() {
+        let mut st = sample_state(Screen::Settings);
+        st.banner = Some((false, "已复制密码".into()));
+        let mut daemon_st = DaemonStatus {
+            unlocked: true,
+            session_id: Some(1),
+            email: "alice@studio.dev".into(),
+            server_url: "https://vault.bitwarden.com".into(),
+            key_count: 1,
+            item_count: 1,
+            cache_bytes: 128,
+            last_sync_at: None,
+            last_sync_failed: false,
+            sync_revision: 0,
+            agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+            },
+            windows_hello_available: false,
+            windows_hello_enabled: false,
+            has_dpapi_wrapped_key: false,
+            session_monitor_active: true,
+            update: vkey_ipc::UpdateInfo {
+                current_version: "9.9.9".into(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            },
+        };
+
+        st.apply_daemon_status(daemon_st.clone());
+        // Independent mismatch state is recorded without being masked by or overwriting `banner`.
+        assert_eq!(st.daemon_version_mismatch.as_deref(), Some("9.9.9"));
+        assert_eq!(st.banner, Some((false, "已复制密码".into())));
+        assert!(format_version_mismatch_banner("9.9.9").contains("系统托盘完全退出"));
+        assert!(poll_session_watchdog_at(&mut st, 1_700_000_000));
+        assert!(!poll_session_watchdog_at(&mut st, 1_700_000_000));
+        assert_eq!(
+            screen_settings::format_settings_version(Some("9.9.9")),
+            format!("v{UI_VERSION}（后台 v9.9.9）")
+        );
+        assert_eq!(
+            screen_settings::format_settings_version(None),
+            format!("v{UI_VERSION}")
+        );
+        assert_eq!(
+            screen_settings::format_settings_version(Some("  ")),
+            format!("v{UI_VERSION}")
+        );
+
+        // Dismissing mismatch keeps it dismissed across repeated refreshes of the same version,
+        // but reappears if the daemon version changes to another mismatched version.
+        st.dismiss_version_mismatch();
+        assert!(st.daemon_version_mismatch.is_none());
+        st.apply_daemon_status(daemon_st.clone());
+        assert!(st.daemon_version_mismatch.is_none());
+        daemon_st.update.current_version = "9.9.10".into();
+        st.apply_daemon_status(daemon_st.clone());
+        assert_eq!(st.daemon_version_mismatch.as_deref(), Some("9.9.10"));
+
+        // Once daemon version matches UI_VERSION again, mismatch clears and watchdog redraws.
+        daemon_st.update.current_version = UI_VERSION.into();
+        st.apply_daemon_status(daemon_st);
+        assert!(st.daemon_version_mismatch.is_none());
+        assert!(poll_session_watchdog_at(&mut st, 1_700_000_000));
+        assert_eq!(
+            screen_settings::format_settings_version(Some(UI_VERSION)),
+            format!("v{UI_VERSION}")
+        );
+    }
+
+    #[test]
+    fn app_icon_png_asset_decodes_in_rune() {
+        assert!(APP_ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(rune::set_app_icon(APP_ICON_PNG).is_ok());
     }
 }

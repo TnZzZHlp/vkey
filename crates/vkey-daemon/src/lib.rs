@@ -32,8 +32,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::tray::{TrayCommand, spawn_tray};
 use crate::updater::{
-    CURRENT_VERSION, Schema1Manifest, StagedUpdate, check_for_update, download_and_stage_update,
-    replace_current_executable,
+    CURRENT_VERSION, Schema1Manifest, StagedUpdate, UpdateSequenceState, UpdaterError,
+    check_for_update, download_and_stage_update, replace_current_executable,
+    rollback_executable_replacement,
 };
 
 /// DPAPI-protected recovery bundle stored in `%LOCALAPPDATA%\vkey\wrapped_key.dpapi`.
@@ -306,6 +307,15 @@ struct DaemonShared {
     /// Serializes concurrent `RpcRequest::Sync` operations (UI + tray) so older responses
     /// can never overwrite newer ones out of order.
     sync_op_lock: tokio::sync::Mutex<()>,
+    /// Serializes concurrent `RpcRequest::ApplyUpdate` operations so two clients cannot race
+    /// on staging, replacing `vkey.exe`, or spawning replacement daemons.
+    update_op_lock: tokio::sync::Mutex<()>,
+    /// Set once an in-place update has been committed (or hit an unrecoverable rollback failure)
+    /// so further replacement attempts are blocked until restart.
+    update_committed: AtomicBool,
+    /// Persistent shutdown flag paired with `shutdown: Notify` so a concurrent tray event can
+    /// never cause a `notify_waiters()` wakeup to be lost.
+    shutdown_signaled: AtomicBool,
     sync_status: Mutex<SyncStatusState>,
     lock_policy: Mutex<LockPolicy>,
     agent_pipe_status: Mutex<AgentPipeStatus>,
@@ -316,6 +326,11 @@ struct DaemonShared {
 }
 
 impl DaemonShared {
+    fn request_shutdown(&self) {
+        self.shutdown_signaled.store(true, Ordering::SeqCst);
+        self.shutdown.notify_waiters();
+    }
+
     fn config_snapshot(&self) -> VkeyConfig {
         self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -451,25 +466,31 @@ pub fn spawn_ui_process() {
         | vkey_win::startup::FocusOutcome::FoundButNotForeground => return,
         vkey_win::startup::FocusOutcome::NotFound => {}
     }
-    match std::env::current_exe() {
-        Ok(exe) => {
-            if let Err(err) = Command::new(exe).arg("--ui").spawn() {
-                error!(%err, "failed to launch vkey-ui subprocess");
-            }
-        }
-        Err(err) => error!(%err, "failed to resolve current executable path"),
+    if let Err(err) = spawn_ui_process_with_args(&["--ui"]) {
+        error!(%err, "failed to launch vkey-ui subprocess");
     }
 }
 
+/// Spawns the replacement `vkey-ui` after an in-app self-update without focusing any dying
+/// old-version window (`--ui --after-update` waits for the previous UI mutex to be released).
+pub fn spawn_ui_process_after_update() -> Result<std::process::Child, std::io::Error> {
+    spawn_ui_process_with_args(&["--ui", "--after-update"])
+}
+
+fn spawn_ui_process_with_args(args: &[&str]) -> Result<std::process::Child, std::io::Error> {
+    let exe = std::env::current_exe()?;
+    Command::new(exe).args(args).spawn()
+}
+
 /// Entrypoint for `vkey-daemon` (single-threaded Tokio runtime, zero GPU initialization).
-pub fn run(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(minimized: bool, reopen_ui: bool) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(run_async(minimized))
+    rt.block_on(run_async(minimized, reopen_ui))
 }
 
-async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_async(minimized: bool, reopen_ui: bool) -> Result<(), Box<dyn std::error::Error>> {
     let config_path = VkeyConfig::config_path();
     let wrapped_key_path = VkeyConfig::wrapped_key_path();
     let vault_cache_path = VkeyConfig::vault_cache_path();
@@ -512,6 +533,9 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
         cache_generation: AtomicU64::new(0),
         dpapi_persist_dirty: AtomicBool::new(false),
         sync_op_lock: tokio::sync::Mutex::new(()),
+        update_op_lock: tokio::sync::Mutex::new(()),
+        update_committed: AtomicBool::new(false),
+        shutdown_signaled: AtomicBool::new(false),
         sync_status: Mutex::new(SyncStatusState {
             last_sync_at: initial_sync_at,
             last_sync_failed: false,
@@ -647,8 +671,65 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // First-run onboarding: if not minimized and no email configured yet, open UI once.
-    if !minimized && needs_onboarding {
+    // Reopen UI automatically after an in-app self-update handoff (with bounded retry and
+    // `--after-update` so the dying old UI is never focused), or open once on first-run onboarding.
+    if reopen_ui {
+        let s = shared.clone();
+        tokio::spawn(async move {
+            for attempt in 1..=3u32 {
+                let res = tokio::task::spawn_blocking(spawn_ui_process_after_update).await;
+                match res {
+                    Ok(Ok(mut child)) => {
+                        // Monitor for up to 12s (> 2x the child's 5s mutex retry window) using
+                        // async sleeps so daemon shutdown can cancel monitoring immediately.
+                        let mut exited_timeout = false;
+                        for _ in 0..120 {
+                            match child.try_wait() {
+                                Ok(Some(status)) => {
+                                    exited_timeout = status.code() == Some(2);
+                                    break;
+                                }
+                                Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+                                Err(_) => break,
+                            }
+                        }
+                        if !exited_timeout {
+                            break;
+                        }
+                        warn!(
+                            attempt,
+                            "replacement vkey-ui timed out waiting for old UI mutex; retrying"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        error!(%err, attempt, "failed to relaunch vkey-ui after update");
+                    }
+                    Err(err) => {
+                        error!(%err, attempt, "relaunch vkey-ui task panicked");
+                    }
+                }
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                }
+            }
+            // Retry cleaning up `vkey.exe.old` in the background once the old UI process has
+            // finished exiting, serialized with `update_op_lock` so it can never delete a
+            // subsequent update's rollback backup.
+            if let Ok(exe) = std::env::current_exe() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let Ok(_update_guard) = s.update_op_lock.try_lock() else {
+                    return;
+                };
+                if s.update_committed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    vkey_win::startup::cleanup_old_executable(&exe);
+                })
+                .await;
+            }
+        });
+    } else if !minimized && needs_onboarding {
         drop(tokio::task::spawn_blocking(spawn_ui_process));
     }
 
@@ -656,8 +737,17 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     // 6. Main event loop: handle tray commands & graceful shutdown.
     loop {
+        let shutdown_fut = shared.shutdown.notified();
+        tokio::pin!(shutdown_fut);
+        // Check persistent flag AFTER registering `notified()` so no wakeup can ever be lost
+        // even if a concurrent tray command was selected on the previous iteration.
+        if shared.shutdown_signaled.load(Ordering::SeqCst) {
+            info!("vkey-daemon shutting down");
+            break;
+        }
         tokio::select! {
-            _ = shared.shutdown.notified() => {
+            biased;
+            _ = &mut shutdown_fut => {
                 info!("vkey-daemon shutting down");
                 break;
             }
@@ -697,7 +787,162 @@ async fn run_async(minimized: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Result of handling a single authenticated IPC RPC, pairing the response payload with a
+/// request-local shutdown disposition so unrelated concurrent connections can never terminate
+/// the daemon before the initiating connection finishes flushing its reply.
+struct RpcOutcome {
+    response: RpcResponse,
+    trigger_shutdown: bool,
+}
+
+impl RpcOutcome {
+    fn reply(response: RpcResponse) -> Self {
+        Self {
+            response,
+            trigger_shutdown: false,
+        }
+    }
+
+    fn reply_and_shutdown(response: RpcResponse) -> Self {
+        Self {
+            response,
+            trigger_shutdown: true,
+        }
+    }
+}
+
 async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
+    handle_rpc_with_outcome(shared, req).await.response
+}
+
+async fn handle_rpc_with_outcome(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcOutcome {
+    match req {
+        RpcRequest::ApplyUpdate => handle_apply_update(shared).await,
+        RpcRequest::Shutdown => {
+            shared.lock_vault("ipc_shutdown");
+            RpcOutcome::reply_and_shutdown(RpcResponse::Ok {
+                message: "vkey-daemon 正在退出".into(),
+            })
+        }
+        other => RpcOutcome::reply(handle_rpc_regular(shared, other).await),
+    }
+}
+
+async fn handle_apply_update(shared: Arc<DaemonShared>) -> RpcOutcome {
+    let Ok(_update_guard) = shared.update_op_lock.try_lock() else {
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: "更新正在进行中，请勿重复操作".into(),
+        });
+    };
+    if shared.update_committed.load(Ordering::SeqCst) {
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: "更新已完成替换，请从系统托盘完全退出 VKey 后重新启动".into(),
+        });
+    }
+    let manifest = shared
+        .pending_manifest
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(manifest) = manifest else {
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: "当前没有可应用的已验签更新，请先检查更新".into(),
+        });
+    };
+    // Revalidate monotonic sequence immediately before staging/committing under lock.
+    let seq_path = VkeyConfig::update_state_path();
+    let seq_state = UpdateSequenceState::load(&seq_path);
+    if manifest.sequence <= seq_state.last_accepted_sequence {
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: format!(
+                "更新序列号 {} 不高于当前已接受序列号 {}，已拒绝回滚",
+                manifest.sequence, seq_state.last_accepted_sequence
+            ),
+        });
+    }
+    let staged = match download_and_stage_update(&manifest).await {
+        Ok(s) => s,
+        Err(e) => {
+            return RpcOutcome::reply(RpcResponse::Error {
+                message: e.to_string(),
+            });
+        }
+    };
+    let current_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged.staging_dir);
+            return RpcOutcome::reply(RpcResponse::Error {
+                message: e.to_string(),
+            });
+        }
+    };
+    // Re-read `launch_at_login` immediately before replacement so settings changes made
+    // while downloading are not overwritten by a stale snapshot.
+    let launch_at_login = shared.config_snapshot().launch_at_login;
+    if let Err(e) = replace_current_executable(
+        &current_exe,
+        &staged.staged_binary,
+        staged.sequence,
+        launch_at_login,
+    ) {
+        let _ = std::fs::remove_dir_all(&staged.staging_dir);
+        if matches!(e, UpdaterError::RollbackFailed(_)) {
+            shared.update_committed.store(true, Ordering::SeqCst);
+            return RpcOutcome::reply(RpcResponse::Error {
+                message: format!(
+                    "更新替换及自动回滚均失败（{e}），请从系统托盘完全退出 VKey 后重新启动或重新安装"
+                ),
+            });
+        }
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: e.to_string(),
+        });
+    }
+    let _ = std::fs::remove_dir_all(&staged.staging_dir);
+    *shared.staged_update.lock().unwrap_or_else(|e| e.into_inner()) = Some(staged);
+
+    // Safe handoff: zeroize secrets, spawn replacement with `--after-update --reopen-ui`
+    // (waits for daemon mutex, cleans up `vkey.exe.old`, and reopens the new UI binary).
+    // Shutdown is signaled by THIS connection only AFTER this IPC response is flushed.
+    shared.lock_vault("update_handoff");
+    if let Err(e) = Command::new(&current_exe)
+        .args([
+            "--background",
+            "--minimized",
+            "--after-update",
+            "--reopen-ui",
+        ])
+        .spawn()
+    {
+        if let Err(rb_err) = rollback_executable_replacement(&current_exe) {
+            shared.update_committed.store(true, Ordering::SeqCst);
+            return RpcOutcome::reply(RpcResponse::Error {
+                message: format!(
+                    "替换成功但拉起新进程失败（{e}），且自动回滚失败（{rb_err}）；请从系统托盘完全退出 VKey 后重新启动"
+                ),
+            });
+        }
+        if let Err(seq_err) = seq_state.save(&seq_path) {
+            shared.update_committed.store(true, Ordering::SeqCst);
+            return RpcOutcome::reply(RpcResponse::Error {
+                message: format!(
+                    "拉起新版本进程失败（{e}），程序已回滚但恢复更新序列状态失败（{seq_err}）；请从系统托盘完全退出 VKey 后重新启动"
+                ),
+            });
+        }
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: format!("拉起新版本进程失败，已自动回滚到当前版本: {e}"),
+        });
+    }
+    shared.update_committed.store(true, Ordering::SeqCst);
+
+    RpcOutcome::reply_and_shutdown(RpcResponse::Ok {
+        message: "更新已验证并替换，正在重启 vkey-daemon".into(),
+    })
+}
+
+async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
     match req {
         RpcRequest::Status => RpcResponse::Status(shared.status()),
 
@@ -1462,70 +1707,8 @@ async fn handle_rpc(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
             Err(e) => RpcResponse::Error { message: e.to_string() },
         },
 
-        RpcRequest::ApplyUpdate => {
-            let cfg = shared.config_snapshot();
-            let manifest = shared
-                .pending_manifest
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let Some(manifest) = manifest else {
-                return RpcResponse::Error {
-                    message: "当前没有可应用的已验签更新，请先检查更新".into(),
-                };
-            };
-            let staged = match download_and_stage_update(&manifest).await {
-                Ok(s) => s,
-                Err(e) => return RpcResponse::Error { message: e.to_string() },
-            };
-            let current_exe = match std::env::current_exe() {
-                Ok(p) => p,
-                Err(e) => return RpcResponse::Error { message: e.to_string() },
-            };
-            if let Err(e) = replace_current_executable(
-                &current_exe,
-                &staged.staged_binary,
-                staged.sequence,
-                cfg.launch_at_login,
-            ) {
-                let _ = std::fs::remove_dir_all(&staged.staging_dir);
-                return RpcResponse::Error { message: e.to_string() };
-            }
-            let _ = std::fs::remove_dir_all(&staged.staging_dir);
-            *shared.staged_update.lock().unwrap_or_else(|e| e.into_inner()) = Some(staged);
-
-            // Safe handoff: zeroize secrets, spawn replacement with `--after-update` (waits for mutex),
-            // and trigger immediate shutdown of current daemon.
-            shared.lock_vault("update_handoff");
-            if let Err(e) = Command::new(&current_exe)
-                .args(["--background", "--minimized", "--after-update"])
-                .spawn()
-            {
-                return RpcResponse::Error {
-                    message: format!("替换成功但拉起新进程失败，请手动重启 vkey: {e}"),
-                };
-            }
-            let s_exit = shared.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                s_exit.shutdown.notify_waiters();
-            });
-
-            RpcResponse::Ok {
-                message: "更新已验证并替换，正在重启 vkey-daemon".into(),
-            }
-        }
-
-        RpcRequest::Shutdown => {
-            shared.lock_vault("ipc_shutdown");
-            let s_exit = shared.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                s_exit.shutdown.notify_waiters();
-            });
-            RpcResponse::Ok {
-                message: "vkey-daemon 正在退出".into(),
-            }
+        RpcRequest::ApplyUpdate | RpcRequest::Shutdown => {
+            unreachable!("handled directly by handle_rpc_with_outcome")
         }
     }
 }
@@ -1711,11 +1894,19 @@ where
                         break;
                     }
                 };
-                let response = handle_rpc(shared.clone(), request).await;
-                if write_ipc_async(&mut stream, &IpcResponseEnvelope::Response { response })
-                    .await
-                    .is_err()
-                {
+                let outcome = handle_rpc_with_outcome(shared.clone(), request).await;
+                let write_res = write_ipc_async(
+                    &mut stream,
+                    &IpcResponseEnvelope::Response {
+                        response: outcome.response,
+                    },
+                )
+                .await;
+                if outcome.trigger_shutdown {
+                    shared.request_shutdown();
+                    break;
+                }
+                if write_res.is_err() {
                     break;
                 }
             }
@@ -1819,6 +2010,9 @@ mod tests {
             cache_generation: AtomicU64::new(0),
             dpapi_persist_dirty: AtomicBool::new(false),
             sync_op_lock: tokio::sync::Mutex::new(()),
+            update_op_lock: tokio::sync::Mutex::new(()),
+            update_committed: AtomicBool::new(false),
+            shutdown_signaled: AtomicBool::new(false),
             sync_status: Mutex::new(SyncStatusState {
                 last_sync_at: initial_sync_at,
                 last_sync_failed: false,
@@ -2630,6 +2824,9 @@ mod tests {
             cache_generation: AtomicU64::new(0),
             dpapi_persist_dirty: AtomicBool::new(true),
             sync_op_lock: tokio::sync::Mutex::new(()),
+            update_op_lock: tokio::sync::Mutex::new(()),
+            update_committed: AtomicBool::new(false),
+            shutdown_signaled: AtomicBool::new(false),
             sync_status: Mutex::new(SyncStatusState::default()),
             lock_policy: Mutex::new(LockPolicy::new(
                 vkey_core::LockTimeout::Never,
@@ -2674,6 +2871,46 @@ mod tests {
         let vault = shared.vault.lock().unwrap();
         assert!(shared.try_persist_session_bundle_locked(&vault, &disabled_cfg));
         assert!(!shared.dpapi_persist_dirty.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_update_rejects_concurrent_and_committed_requests() {
+        let dir = test_temp_dir("apply-update-lock");
+        let shared = make_test_shared(&dir);
+
+        // Hold update_op_lock to simulate an in-flight ApplyUpdate.
+        let guard = shared.update_op_lock.lock().await;
+        let resp = handle_rpc(shared.clone(), RpcRequest::ApplyUpdate).await;
+        assert!(matches!(
+            resp,
+            RpcResponse::Error { ref message } if message.contains("更新正在进行中")
+        ));
+        drop(guard);
+
+        // Once committed, subsequent ApplyUpdate requests are rejected cleanly.
+        shared.update_committed.store(true, Ordering::SeqCst);
+        let resp2 = handle_rpc(shared.clone(), RpcRequest::ApplyUpdate).await;
+        assert!(matches!(
+            resp2,
+            RpcResponse::Error { ref message } if message.contains("更新已完成替换")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_rpc_returns_request_local_shutdown_disposition() {
+        let dir = test_temp_dir("shutdown-flag");
+        let shared = make_test_shared(&dir);
+
+        let status_outcome = handle_rpc_with_outcome(shared.clone(), RpcRequest::Status).await;
+        assert!(!status_outcome.trigger_shutdown);
+
+        let outcome = handle_rpc_with_outcome(shared.clone(), RpcRequest::Shutdown).await;
+        assert!(matches!(outcome.response, RpcResponse::Ok { .. }));
+        assert!(outcome.trigger_shutdown);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

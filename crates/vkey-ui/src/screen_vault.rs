@@ -1208,6 +1208,23 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
         .child(toolbar)
         .child(divider_h(p).key("vault-toolbar-div"));
 
+    if let Some(daemon_ver) = &s.daemon_version_mismatch {
+        root = root.child(
+            el().key("vault-version-mismatch-wrap")
+                .w_full()
+                .px(GUTTER_LG)
+                .py(GUTTER_SM)
+                .fill(p.surface)
+                .child(feedback_banner(
+                    "vault-version-mismatch",
+                    true,
+                    crate::format_version_mismatch_banner(daemon_ver),
+                    p,
+                    |st: &mut UiState| st.dismiss_version_mismatch(),
+                )),
+        );
+    }
+
     if let Some((is_err, msg)) = &s.banner {
         root = root.child(
             el().key("vault-banner-wrap")

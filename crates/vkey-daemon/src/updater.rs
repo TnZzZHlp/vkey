@@ -338,13 +338,27 @@ pub fn replace_current_executable(
     if new_on_dest.exists() {
         let _ = std::fs::remove_file(&new_on_dest);
     }
-    std::fs::copy(staged_binary, &new_on_dest)?;
-
-    if old_path.exists() {
-        let _ = std::fs::remove_file(&old_path);
+    if let Err(err) = std::fs::copy(staged_binary, &new_on_dest) {
+        let _ = std::fs::remove_file(&new_on_dest);
+        return Err(UpdaterError::Io(err));
     }
 
-    std::fs::rename(current_exe, &old_path)?;
+    if old_path.exists()
+        && let Err(err) = std::fs::remove_file(&old_path)
+    {
+        let _ = std::fs::remove_file(&new_on_dest);
+        return Err(UpdaterError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "无法清理旧版本备份文件（可能仍被旧窗口占用），请关闭 VKey 后重试: {err}"
+            ),
+        )));
+    }
+
+    if let Err(err) = std::fs::rename(current_exe, &old_path) {
+        let _ = std::fs::remove_file(&new_on_dest);
+        return Err(UpdaterError::Io(err));
+    }
     if let Err(err) = std::fs::rename(&new_on_dest, current_exe) {
         warn!(%err, "failed to commit new binary; rolling back");
         let _ = std::fs::remove_file(&new_on_dest);
@@ -356,18 +370,53 @@ pub fn replace_current_executable(
         return Err(UpdaterError::Io(err));
     }
 
-    let _ = std::fs::remove_file(staged_binary);
-
     let seq_state = UpdateSequenceState {
         last_accepted_sequence: new_sequence,
     };
-    let _ = seq_state.save(&VkeyConfig::update_state_path());
+    if let Err(err) = seq_state.save(&VkeyConfig::update_state_path()) {
+        warn!(%err, "failed to persist accepted update sequence; rolling back binary");
+        if let Err(rb_err) = rollback_executable_replacement(current_exe) {
+            return Err(UpdaterError::RollbackFailed(format!(
+                "sequence save error: {err}; rollback error: {rb_err}"
+            )));
+        }
+        return Err(err);
+    }
+
+    let _ = std::fs::remove_file(staged_binary);
 
     if launch_at_login
         && let Err(err) = set_launch_at_login(true, current_exe)
     {
         warn!(%err, "failed to refresh HKCU Run key after update");
     }
+    Ok(())
+}
+
+/// Rolls back an in-place executable replacement by restoring `vkey.exe.old` -> `vkey.exe`.
+pub fn rollback_executable_replacement(current_exe: &Path) -> Result<(), UpdaterError> {
+    let old_path = old_executable_path(current_exe);
+    if !old_path.exists() {
+        return Err(UpdaterError::RollbackFailed(
+            "previous executable backup not found".into(),
+        ));
+    }
+    let mut failed_os = current_exe.as_os_str().to_os_string();
+    failed_os.push(".failed");
+    let failed_path = PathBuf::from(failed_os);
+    if failed_path.exists() {
+        let _ = std::fs::remove_file(&failed_path);
+    }
+    if current_exe.exists() {
+        std::fs::rename(current_exe, &failed_path)?;
+    }
+    if let Err(err) = std::fs::rename(&old_path, current_exe) {
+        let _ = std::fs::rename(&failed_path, current_exe);
+        return Err(UpdaterError::RollbackFailed(format!(
+            "failed to restore previous binary: {err}"
+        )));
+    }
+    let _ = std::fs::remove_file(&failed_path);
     Ok(())
 }
 

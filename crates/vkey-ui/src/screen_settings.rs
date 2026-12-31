@@ -434,11 +434,11 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .map(|st| format_bytes(st.cache_bytes))
         .unwrap_or_else(|| "0 B".into());
 
-    let version_str = s
-        .status
-        .as_ref()
-        .map(|st| format!("v{}", st.update.current_version))
-        .unwrap_or_else(|| concat!("v", env!("CARGO_PKG_VERSION")).to_string());
+    let version_str = format_settings_version(
+        s.status
+            .as_ref()
+            .map(|st| st.update.current_version.as_str()),
+    );
     let available_ver = s
         .status
         .as_ref()
@@ -649,6 +649,16 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .gap(GUTTER_MD)
         .fill(p.surface);
 
+    if let Some(daemon_ver) = &s.daemon_version_mismatch {
+        content = content.child(feedback_banner(
+            "settings-version-mismatch",
+            true,
+            crate::format_version_mismatch_banner(daemon_ver),
+            p,
+            |st: &mut UiState| st.dismiss_version_mismatch(),
+        ));
+    }
+
     if let Some((is_err, msg)) = &s.banner {
         content = content.child(feedback_banner(
             "settings-banner",
@@ -676,4 +686,16 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .child(toolbar)
         .child(divider_h(p).key("settings-toolbar-div"))
         .child(content)
+}
+
+pub(crate) fn format_settings_version(daemon_version: Option<&str>) -> String {
+    match daemon_version
+        .map(|v| v.trim().trim_start_matches('v'))
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) if v != crate::UI_VERSION => {
+            format!("v{}（后台 v{v}）", crate::UI_VERSION)
+        }
+        _ => format!("v{}", crate::UI_VERSION),
+    }
 }

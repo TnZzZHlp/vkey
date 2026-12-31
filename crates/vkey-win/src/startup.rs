@@ -26,12 +26,12 @@ impl Drop for SingleInstanceGuard {
 }
 
 /// Attempts to acquire the per-user daemon single-instance mutex (`Local\vkey-daemon-mutex`).
-/// When `retry_for_handoff` is true (used during `--after-update` restart), retries briefly
-/// while the previous daemon releases its mutex and exits.
+/// When `retry_for_handoff` is true (used during `--after-update` restart), retries for up to
+/// 10 seconds while the previous daemon finishes flushing its IPC reply, releases its mutex, and exits.
 pub fn try_acquire_single_instance(
     retry_for_handoff: bool,
 ) -> Result<Option<SingleInstanceGuard>, WinError> {
-    let attempts = if retry_for_handoff { 25 } else { 1 };
+    let attempts = if retry_for_handoff { 50 } else { 1 };
     for attempt in 0..attempts {
         if let Some(guard) = try_acquire_named_mutex("Local\\vkey-daemon-mutex")? {
             return Ok(Some(guard));
@@ -306,6 +306,41 @@ pub enum UiInstanceOutcome<G = SingleInstanceGuard> {
     SignaledExisting,
     /// Another UI instance held the mutex across all retries and no verified window was found.
     TimedOutWithoutWindow,
+}
+
+/// Acquires the UI single-instance mutex after an in-app self-update handoff.
+///
+/// Unlike [`acquire_or_focus_ui_instance`], this NEVER focuses an existing window because the
+/// existing UI process is the previous binary version that is currently shutting down. Instead,
+/// it waits up to 5 seconds for the previous UI to release its mutex and then takes ownership.
+pub fn acquire_ui_instance_after_update()
+-> Result<UiInstanceOutcome<SingleInstanceGuard>, WinError> {
+    acquire_ui_instance_after_update_with(
+        try_acquire_ui_single_instance,
+        || std::thread::sleep(Duration::from_millis(100)),
+        50,
+    )
+}
+
+fn acquire_ui_instance_after_update_with<G, FAcq, FSleep>(
+    mut try_acquire: FAcq,
+    mut sleep: FSleep,
+    max_attempts: usize,
+) -> Result<UiInstanceOutcome<G>, WinError>
+where
+    FAcq: FnMut() -> Result<Option<G>, WinError>,
+    FSleep: FnMut(),
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        if let Some(guard) = try_acquire()? {
+            return Ok(UiInstanceOutcome::Acquired(guard));
+        }
+        if attempt + 1 < attempts {
+            sleep();
+        }
+    }
+    Ok(UiInstanceOutcome::TimedOutWithoutWindow)
 }
 
 /// Acquires the UI single-instance mutex, or focuses the already-running UI window.
@@ -608,6 +643,44 @@ mod tests {
             normalize_win_path_str(r"C:\Users\Üser\vkey.exe"),
             normalize_win_path_str(r"c:\users\üser\vkey.exe")
         );
+    }
+
+    #[test]
+    fn acquire_ui_after_update_waits_for_mutex_without_focusing_old_window() {
+        let mut attempts = 0;
+        let mut sleeps = 0;
+        let res = acquire_ui_instance_after_update_with(
+            || {
+                attempts += 1;
+                if attempts < 4 {
+                    Ok(None)
+                } else {
+                    Ok(Some(99u32))
+                }
+            },
+            || sleeps += 1,
+            10,
+        )
+        .unwrap();
+        assert_eq!(res, UiInstanceOutcome::Acquired(99));
+        assert_eq!(attempts, 4);
+        assert_eq!(sleeps, 3);
+    }
+
+    #[test]
+    fn acquire_ui_after_update_times_out_when_old_ui_never_exits() {
+        let mut attempts = 0;
+        let res = acquire_ui_instance_after_update_with::<u32, _, _>(
+            || {
+                attempts += 1;
+                Ok(None)
+            },
+            || {},
+            3,
+        )
+        .unwrap();
+        assert_eq!(res, UiInstanceOutcome::TimedOutWithoutWindow);
+        assert_eq!(attempts, 3);
     }
 
     #[test]

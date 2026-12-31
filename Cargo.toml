@@ -111,6 +111,9 @@ vkey-daemon.workspace = true
 vkey-ui.workspace = true
 vkey-win.workspace = true
 
+[build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
