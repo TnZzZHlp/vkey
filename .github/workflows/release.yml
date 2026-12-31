@@ -126,6 +126,9 @@ jobs:
             $iscc = (Get-Command iscc -ErrorAction Stop).Source
           }
           & $iscc "/DMyAppVersion=$version" "/DSourceExe=..\dist\vkey.exe" "/DOutputDir=..\dist" packaging\vkey.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
           $installer = "dist\vkey-$version-windows-x86_64-setup.exe"
           if (-not (Test-Path $installer)) {
             throw "Expected installer not found: $installer"

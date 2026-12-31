@@ -52,6 +52,19 @@ jobs:
             $env:RUSTFLAGS = "-C linker=lld-link"
           }
           cargo test --workspace --lib --bins --tests
+      - name: Verify Inno Setup script compiles
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = (Get-Command iscc -ErrorAction Stop).Source
+          }
+          $dummyExe = Join-Path $env:RUNNER_TEMP "vkey.exe"
+          Set-Content -Path $dummyExe -Value "dummy" -NoNewline
+          & $iscc "/DMyAppVersion=0.0.0" "/DSourceExe=$dummyExe" "/DOutputDir=$env:RUNNER_TEMP" packaging\vkey.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
 
   build-windows:
     runs-on: ubuntu-latest

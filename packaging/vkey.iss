@@ -250,7 +250,12 @@ begin
   Result := True;
   CbNeeded := 0;
   BufBytes := DWORD(SizeOf(Pids));
-  if (not K32EnumProcesses(Pids, BufBytes, CbNeeded)) or (CbNeeded >= BufBytes) then
+  if not K32EnumProcesses(Pids, BufBytes, CbNeeded) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  if CbNeeded >= BufBytes then
   begin
     Result := False;
     Exit;
