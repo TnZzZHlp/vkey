@@ -2,6 +2,7 @@ use aes::Aes256;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use hmac::{Hmac, Mac};
+use rand::RngCore;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -101,14 +102,33 @@ pub fn decrypt_string(
     enc_str: &str,
     key: &UserSymmetricKey,
 ) -> Result<Zeroizing<String>, CryptoError> {
-    let bytes = decrypt_enc_string(enc_str, key)?;
-    let s = String::from_utf8(bytes.to_vec())?;
-    Ok(Zeroizing::new(s))
+    let mut bytes = decrypt_enc_string(enc_str, key)?;
+    let raw = std::mem::take(&mut *bytes);
+    match String::from_utf8(raw) {
+        Ok(s) => Ok(Zeroizing::new(s)),
+        Err(err) => {
+            // Ensure invalid UTF-8 bytes are still zeroized before returning the error.
+            let _wipe = Zeroizing::new(err.into_bytes());
+            Err(CryptoError::DecryptFailed)
+        }
+    }
 }
 
-/// Helper for unit tests to produce valid Type-2 Bitwarden EncStrings.
-pub fn encrypt_for_test(plaintext: &[u8], key: &UserSymmetricKey, iv: [u8; 16]) -> String {
-    let mut buf = vec![0u8; plaintext.len() + 16];
+/// Encrypts plaintext bytes into a Type-2 Bitwarden EncString (`2.<iv>|<ct>|<mac>`)
+/// using a fresh OS-CSPRNG 16-byte IV, AES-256-CBC with PKCS7 padding, and HMAC-SHA256.
+pub fn encrypt_enc_string(plaintext: &[u8], key: &UserSymmetricKey) -> String {
+    let mut iv = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut iv);
+    encrypt_with_iv(plaintext, key, iv)
+}
+
+/// Encrypts a UTF-8 string into a Type-2 Bitwarden EncString.
+pub fn encrypt_string(plaintext: &str, key: &UserSymmetricKey) -> String {
+    encrypt_enc_string(plaintext.as_bytes(), key)
+}
+
+fn encrypt_with_iv(plaintext: &[u8], key: &UserSymmetricKey, iv: [u8; 16]) -> String {
+    let mut buf = Zeroizing::new(vec![0u8; plaintext.len() + 16]);
     buf[..plaintext.len()].copy_from_slice(plaintext);
     let ct = Aes256CbcEnc::new(key.enc_key().into(), &iv.into())
         .encrypt_padded_mut::<Pkcs7>(&mut buf, plaintext.len())
@@ -120,6 +140,11 @@ pub fn encrypt_for_test(plaintext: &[u8], key: &UserSymmetricKey, iv: [u8; 16]) 
     let tag = mac.finalize().into_bytes();
 
     format!("2.{}|{}|{}", B64.encode(iv), B64.encode(ct), B64.encode(tag))
+}
+
+/// Helper for unit tests to produce valid Type-2 Bitwarden EncStrings with a deterministic IV.
+pub fn encrypt_for_test(plaintext: &[u8], key: &UserSymmetricKey, iv: [u8; 16]) -> String {
+    encrypt_with_iv(plaintext, key, iv)
 }
 
 #[cfg(test)]

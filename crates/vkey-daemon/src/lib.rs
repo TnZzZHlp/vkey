@@ -1161,6 +1161,158 @@ async fn handle_apply_update(shared: Arc<DaemonShared>) -> RpcOutcome {
     })
 }
 
+async fn refresh_token_for_mutation(
+    shared: &DaemonShared,
+    client: &BitwardenClient,
+    expected_session_id: u64,
+) -> Result<Zeroizing<String>, String> {
+    let refresh_token = {
+        let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+        if vault.session_id() != Some(expected_session_id) {
+            return Err("操作期间保险库会话已锁定或变更，已取消刷新令牌".into());
+        }
+        vault
+            .refresh_token()
+            .filter(|s| !s.trim().is_empty())
+            .map(|rt| Zeroizing::new(rt.to_string()))
+    };
+    let Some(rt) = refresh_token else {
+        return Err(
+            "登录会话已过期（401），当前本地会话缺少刷新令牌，请锁定后使用主密码重新登录".into(),
+        );
+    };
+    let refreshed = match client.refresh_access_token(&rt).await {
+        Ok(r) => r,
+        Err(BitwardenError::RefreshTokenRejected { message, .. }) => {
+            return Err(format!(
+                "登录会话已过期且刷新令牌已失效，请锁定后使用主密码重新登录（{message}）"
+            ));
+        }
+        Err(BitwardenError::Server { status, message }) => {
+            return Err(format!("刷新访问令牌失败（HTTP {status}）：{message}"));
+        }
+        Err(BitwardenError::Http(http_err)) => {
+            return Err(format!("刷新访问令牌时遇到临时网络错误，请稍后重试（{http_err}）"));
+        }
+        Err(other_err) => {
+            return Err(format!("刷新访问令牌失败：{other_err}"));
+        }
+    };
+    let updated_ok = {
+        let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+        if !vault.update_tokens_for_session(
+            expected_session_id,
+            refreshed.access_token.clone(),
+            refreshed.refresh_token.clone(),
+        ) {
+            false
+        } else {
+            let _ = shared.try_persist_session_bundle_locked(&vault, &cur_cfg);
+            true
+        }
+    };
+    if !updated_ok {
+        return Err("刷新令牌期间保险库会话已锁定或变更，已丢弃结果".into());
+    }
+    Ok(refreshed.access_token)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_post_mutation_sync(
+    shared: &DaemonShared,
+    client: &BitwardenClient,
+    active_token: &str,
+    user_key: &UserSymmetricKey,
+    expected_session_id: u64,
+    gen_before: u64,
+    cache_gen_before: u64,
+    deleted_item_id: Option<&str>,
+) -> Result<(), String> {
+    let apply_sync_failure = |err: String| -> Result<(), String> {
+        // Hold `vault` lock and verify lock_generation + session_id + cache_generation
+        // BEFORE touching disk cache or sync_status so another session's cache is never deleted.
+        let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.lock_generation.load(Ordering::SeqCst) == gen_before
+            && vault.session_id() == Some(expected_session_id)
+        {
+            if let Some(del_id) = deleted_item_id {
+                let _ = vault.remove_item_for_session(expected_session_id, del_id);
+            }
+            if shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before {
+                let _ = remove_file_if_exists(&shared.vault_cache_path);
+                shared
+                    .sync_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_failure();
+            }
+        }
+        Err(err)
+    };
+
+    let fetch_res = match client.fetch_encrypted_vault(active_token).await {
+        Ok(v) => Ok(v),
+        Err(BitwardenError::Server { status: 401, .. }) => {
+            match refresh_token_for_mutation(shared, client, expected_session_id).await {
+                Ok(refreshed_tok) => client
+                    .fetch_encrypted_vault(&refreshed_tok)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(msg) => Err(msg),
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    };
+
+    let encrypted_vault = match fetch_res {
+        Ok(v) => v,
+        Err(e) => return apply_sync_failure(e),
+    };
+    let synced_at = current_unix_secs();
+    let cache_json = match serialize_cached_vault(&encrypted_vault, synced_at) {
+        Ok(j) => j,
+        Err(e) => return apply_sync_failure(e),
+    };
+    let (folders, items, keys) = extract_vault_data(encrypted_vault, user_key);
+
+    // Check lock_generation, session_id, and cache_generation ATOMICALLY while holding `vault` lock
+    // so a concurrent ClearCache can never be overwritten by a stale cache write.
+    let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+    if shared.lock_generation.load(Ordering::SeqCst) != gen_before
+        || vault.session_id() != Some(expected_session_id)
+    {
+        return Ok(());
+    }
+    let cache_still_valid = shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before;
+    if cache_still_valid {
+        if let Err(e) = write_file_atomic(&shared.vault_cache_path, &cache_json) {
+            if let Some(del_id) = deleted_item_id {
+                let _ = vault.remove_item_for_session(expected_session_id, del_id);
+                let _ = remove_file_if_exists(&shared.vault_cache_path);
+            }
+            shared
+                .sync_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure();
+            return Err(format!("写入本地加密缓存失败: {e}"));
+        }
+        if !vault.replace_vault_for_session(expected_session_id, folders, items, keys) {
+            return Err("会话状态已变更".into());
+        }
+        shared
+            .sync_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_success(synced_at);
+    } else {
+        // User cleared disk cache concurrently: still refresh in-memory vault without recreating cache file.
+        let _ = vault.replace_vault_for_session(expected_session_id, folders, items, keys);
+    }
+    Ok(())
+}
+
 async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
     match req {
         RpcRequest::Status => RpcResponse::Status(shared.status()),
@@ -1188,6 +1340,15 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                 }
                 Err(e) => return RpcResponse::Error { message: e.to_string() },
             };
+
+            // Serialize remote vault fetch & local commit with `sync_op_lock` so a concurrent
+            // delete/sync can never be overwritten by a pre-delete snapshot.
+            let _sync_guard = shared.sync_op_lock.lock().await;
+            if shared.lock_generation.load(Ordering::SeqCst) != gen_before {
+                return RpcResponse::Error {
+                    message: "登录过程中发生锁定或策略变更事件，已中止解锁并清零凭证".into(),
+                };
+            }
 
             let encrypted_vault = match client
                 .fetch_encrypted_vault(&outcome.access_token)
@@ -1395,14 +1556,14 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                 Err(message) => return RpcResponse::Error { message },
             };
 
-            let (folders, items, cached_keys) = load_cached_vault(&shared.vault_cache_path)
-                .map(|(sync_data, _)| extract_vault_data(sync_data, &bundle.user_key))
-                .unwrap_or_default();
-            let item_count = items.len();
-            let key_count = cached_keys.len();
+            let cache_gen_before_read = shared.cache_generation.load(Ordering::SeqCst);
+            let (mut folders, mut items, mut cached_keys) =
+                load_cached_vault(&shared.vault_cache_path)
+                    .map(|(sync_data, _)| extract_vault_data(sync_data, &bundle.user_key))
+                    .unwrap_or_default();
 
             let session_id = generate_session_id();
-            {
+            let (item_count, key_count) = {
                 let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
                 let mut cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
                 if shared.lock_generation.load(Ordering::SeqCst) != gen_before
@@ -1417,12 +1578,22 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                         message: "DPAPI 封装密钥与当前配置的账号或服务器不匹配，请使用主密码重新登录".into(),
                     };
                 }
+                // If cache was invalidated/rotated while we were reading it (e.g. concurrent delete
+                // or ClearCache), discard the stale pre-invalidation snapshot so deleted SSH keys
+                // can never be resurrected into the new session.
+                if shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before_read {
+                    folders.clear();
+                    items.clear();
+                    cached_keys.clear();
+                }
                 cur_cfg.manually_locked = false;
                 if let Err(e) = cur_cfg.save(&shared.config_path) {
                     return RpcResponse::Error {
                         message: format!("保存解锁状态失败: {e}"),
                     };
                 }
+                let ic = items.len();
+                let kc = cached_keys.len();
                 vault.unlock(
                     session_id,
                     bundle.server_url,
@@ -1434,7 +1605,8 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                     items,
                     cached_keys,
                 );
-            }
+                (ic, kc)
+            };
             shared.touch_activity();
 
             RpcResponse::Ok {
@@ -1773,12 +1945,247 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
             }
         }
 
+        RpcRequest::UpdateVaultItem {
+            expected_session_id,
+            expected_revision_date,
+            item,
+        } => {
+            if item.kind == vkey_core::VaultItemKind::SshKey {
+                return RpcResponse::Error {
+                    message: "暂不支持在此处编辑 SSH 密钥条目，请使用 Bitwarden 官方客户端修改"
+                        .into(),
+                };
+            }
+            if item.name.trim().is_empty() {
+                return RpcResponse::Error {
+                    message: "凭据名称不能为空".into(),
+                };
+            }
+            let gen_before = shared.lock_generation.load(Ordering::SeqCst);
+            let cache_gen_before = shared.cache_generation.load(Ordering::SeqCst);
+            let _sync_guard = shared.sync_op_lock.lock().await;
+            if shared.lock_generation.load(Ordering::SeqCst) != gen_before {
+                return RpcResponse::Error {
+                    message: "操作期间保险库已锁定，已取消保存".into(),
+                };
+            }
+            let (bound_server_url, mut active_token, user_key, original_item) = {
+                let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                if vault.session_id() != Some(expected_session_id) {
+                    return RpcResponse::Error {
+                        message: "后台保险库会话已变更，请重新解锁".into(),
+                    };
+                }
+                let Some(orig) = vault.items().iter().find(|i| i.id == item.id).cloned() else {
+                    return RpcResponse::Error {
+                        message: "未找到要编辑的凭据条目（可能已被删除），请重新同步".into(),
+                    };
+                };
+                if orig.kind != item.kind {
+                    return RpcResponse::Error {
+                        message: "凭据类型不匹配，已拒绝保存".into(),
+                    };
+                }
+                if orig.revision_date != expected_revision_date {
+                    return RpcResponse::Error {
+                        message: "凭据在编辑期间已被更新（版本冲突），请重新加载后再编辑".into(),
+                    };
+                }
+                match (
+                    vault.session_server_url(),
+                    vault.access_token(),
+                    vault.user_key(),
+                ) {
+                    (Some(srv), Some(t), Some(k)) if !t.is_empty() => (
+                        srv.to_string(),
+                        Zeroizing::new(t.to_string()),
+                        k.clone(),
+                        orig,
+                    ),
+                    _ => {
+                        return RpcResponse::Error {
+                            message: "Vault 未解锁或缺少有效会话令牌，请重新登录".into(),
+                        };
+                    }
+                }
+            };
+            let client = match BitwardenClient::new(&bound_server_url) {
+                Ok(c) => c,
+                Err(e) => return RpcResponse::Error { message: e.to_string() },
+            };
+            let mut update_res = client
+                .update_cipher(&active_token, &original_item, &item, &user_key)
+                .await;
+            if matches!(update_res, Err(BitwardenError::Server { status: 401, .. })) {
+                match refresh_token_for_mutation(&shared, &client, expected_session_id).await {
+                    Ok(new_tok) => {
+                        active_token = new_tok;
+                        update_res = client
+                            .update_cipher(&active_token, &original_item, &item, &user_key)
+                            .await;
+                    }
+                    Err(msg) => return RpcResponse::Error { message: msg },
+                }
+            }
+            if let Err(e) = update_res {
+                return RpcResponse::Error {
+                    message: format!("保存凭据失败：{e}"),
+                };
+            }
+            match commit_post_mutation_sync(
+                &shared,
+                &client,
+                &active_token,
+                &user_key,
+                expected_session_id,
+                gen_before,
+                cache_gen_before,
+                None,
+            )
+            .await
+            {
+                Ok(()) => {
+                    shared.touch_activity();
+                    RpcResponse::Ok {
+                        message: format!("已保存「{}」的修改", item.name.trim()),
+                    }
+                }
+                Err(sync_err) => RpcResponse::Ok {
+                    message: format!(
+                        "服务端已保存「{}」，但本地同步刷新失败（{sync_err}），请点击「立即同步」更新本地视图",
+                        item.name.trim()
+                    ),
+                },
+            }
+        }
+
+        RpcRequest::DeleteVaultItem {
+            expected_session_id,
+            id,
+        } => {
+            let gen_before = shared.lock_generation.load(Ordering::SeqCst);
+            let cache_gen_before = shared.cache_generation.load(Ordering::SeqCst);
+            let _sync_guard = shared.sync_op_lock.lock().await;
+            if shared.lock_generation.load(Ordering::SeqCst) != gen_before {
+                return RpcResponse::Error {
+                    message: "操作期间保险库已锁定，已取消删除".into(),
+                };
+            }
+            let (bound_server_url, bound_email, mut active_token, user_key) = {
+                let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                if vault.session_id() != Some(expected_session_id) {
+                    return RpcResponse::Error {
+                        message: "后台保险库会话已变更，请重新解锁".into(),
+                    };
+                }
+                match (
+                    vault.session_server_url(),
+                    vault.session_email(),
+                    vault.access_token(),
+                    vault.user_key(),
+                ) {
+                    (Some(srv), Some(email), Some(t), Some(k)) if !t.is_empty() => (
+                        srv.to_string(),
+                        email.to_string(),
+                        Zeroizing::new(t.to_string()),
+                        k.clone(),
+                    ),
+                    _ => {
+                        return RpcResponse::Error {
+                            message: "Vault 未解锁或缺少有效会话令牌，请重新登录".into(),
+                        };
+                    }
+                }
+            };
+            let client = match BitwardenClient::new(&bound_server_url) {
+                Ok(c) => c,
+                Err(e) => return RpcResponse::Error { message: e.to_string() },
+            };
+            let mut del_res = client.soft_delete_cipher(&active_token, &id).await;
+            if matches!(del_res, Err(BitwardenError::Server { status: 401, .. })) {
+                match refresh_token_for_mutation(&shared, &client, expected_session_id).await {
+                    Ok(new_tok) => {
+                        active_token = new_tok;
+                        del_res = client.soft_delete_cipher(&active_token, &id).await;
+                    }
+                    Err(msg) => return RpcResponse::Error { message: msg },
+                }
+            }
+            if let Err(e) = del_res {
+                return RpcResponse::Error {
+                    message: format!("移至回收站失败：{e}"),
+                };
+            }
+            // Immediately revoke deleted item & any matching SSH key from memory for ANY unlocked
+            // session belonging to the same `(server_url, email)` account (closing lock+Hello
+            // re-unlock races) AND invalidate stale disk cache if `cache_generation` + account match.
+            let cache_invalidation_err: Option<String> = {
+                let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = vault.remove_item_for_account(&bound_server_url, &bound_email, &id);
+                let cfg_snap = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
+                    && dpapi_bundle_matches_account(&bound_email, &bound_server_url, &cfg_snap)
+                {
+                    match remove_file_if_exists(&shared.vault_cache_path) {
+                        Ok(()) => {
+                            // Bump cache_generation so any concurrent UnlockWithHello that read
+                            // the pre-delete cache file discards its stale snapshot.
+                            shared.cache_generation.fetch_add(1, Ordering::SeqCst);
+                            None
+                        }
+                        Err(e) => {
+                            shared
+                                .sync_status
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_failure();
+                            Some(format!("清理旧缓存文件失败: {e}"))
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(cache_err) = cache_invalidation_err {
+                return RpcResponse::Error {
+                    message: format!(
+                        "服务端已移至回收站，但清理旧本地缓存失败（{cache_err}），请手动清理缓存并重新同步"
+                    ),
+                };
+            }
+            let post_delete_cache_gen = shared.cache_generation.load(Ordering::SeqCst);
+            match commit_post_mutation_sync(
+                &shared,
+                &client,
+                &active_token,
+                &user_key,
+                expected_session_id,
+                gen_before,
+                post_delete_cache_gen,
+                Some(&id),
+            )
+            .await
+            {
+                Ok(()) => {
+                    shared.touch_activity();
+                    RpcResponse::Ok {
+                        message: "已移至回收站".into(),
+                    }
+                }
+                Err(sync_err) => RpcResponse::Ok {
+                    message: format!(
+                        "服务端已移至回收站，但本地同步刷新失败（{sync_err}），请点击「立即同步」"
+                    ),
+                },
+            }
+        }
+
         RpcRequest::ClearCache => {
             let _vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-            shared.cache_generation.fetch_add(1, Ordering::SeqCst);
             if let Err(e) = remove_file_if_exists(&shared.vault_cache_path) {
                 return RpcResponse::Error { message: e.to_string() };
             }
+            shared.cache_generation.fetch_add(1, Ordering::SeqCst);
             shared
                 .sync_status
                 .lock()
@@ -3347,6 +3754,7 @@ mod tests {
             password: Some("secret".into()),
             totp_secret: None,
             uris: vec![],
+            password_history: vec![],
             cardholder_name: None,
             card_brand: None,
             card_number: None,
@@ -3433,6 +3841,111 @@ mod tests {
         )
         .await;
         assert!(matches!(legacy_item, RpcResponse::VaultItem(ref it) if it.id == "item-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_and_delete_vault_item_enforce_session_revision_and_ssh_guard() {
+        let dir = test_temp_dir("update-delete-guards");
+        let shared = make_test_shared(&dir);
+        let item = VaultItem {
+            id: "item-1".into(),
+            kind: vkey_core::VaultItemKind::Login,
+            name: "Example".into(),
+            folder_id: None,
+            favorite: false,
+            revision_date: Some("2026-12-18T14:32:00Z".into()),
+            notes: None,
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            totp_secret: None,
+            uris: vec![],
+            password_history: vec![],
+            cardholder_name: None,
+            card_brand: None,
+            card_number: None,
+            card_exp_month: None,
+            card_exp_year: None,
+            card_code: None,
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: None,
+            ssh_fingerprint: None,
+            ssh_public_key: None,
+        };
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                42,
+                "https://vault.bitwarden.com".into(),
+                "alice@studio.dev".into(),
+                UserSymmetricKey::from_bytes(&[1u8; 64]).unwrap(),
+                Zeroizing::new("access".into()),
+                None,
+                vec![],
+                vec![item.clone()],
+                vec![],
+            );
+        }
+
+        // Wrong session rejected
+        let wrong_sess = handle_rpc(
+            shared.clone(),
+            RpcRequest::UpdateVaultItem {
+                expected_session_id: 999,
+                expected_revision_date: item.revision_date.clone(),
+                item: Box::new(item.clone()),
+            },
+        )
+        .await;
+        assert!(matches!(wrong_sess, RpcResponse::Error { ref message } if message.contains("会话")));
+
+        // Stale revision rejected before any network call
+        let stale_rev = handle_rpc(
+            shared.clone(),
+            RpcRequest::UpdateVaultItem {
+                expected_session_id: 42,
+                expected_revision_date: Some("2026-01-01T00:00:00Z".into()),
+                item: Box::new(item.clone()),
+            },
+        )
+        .await;
+        assert!(matches!(stale_rev, RpcResponse::Error { ref message } if message.contains("版本冲突")));
+
+        // SSH key editing rejected
+        let mut ssh_item = item.clone();
+        ssh_item.kind = vkey_core::VaultItemKind::SshKey;
+        let ssh_err = handle_rpc(
+            shared.clone(),
+            RpcRequest::UpdateVaultItem {
+                expected_session_id: 42,
+                expected_revision_date: ssh_item.revision_date.clone(),
+                item: Box::new(ssh_item),
+            },
+        )
+        .await;
+        assert!(matches!(ssh_err, RpcResponse::Error { ref message } if message.contains("SSH")));
+
+        // Wrong session delete rejected
+        let wrong_del = handle_rpc(
+            shared.clone(),
+            RpcRequest::DeleteVaultItem {
+                expected_session_id: 999,
+                id: "item-1".into(),
+            },
+        )
+        .await;
+        assert!(matches!(wrong_del, RpcResponse::Error { ref message } if message.contains("会话")));
+
+        // remove_item_for_session immediately revokes item
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            assert!(vault.remove_item_for_session(42, "item-1"));
+            assert!(vault.items().is_empty());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

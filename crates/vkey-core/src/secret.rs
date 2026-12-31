@@ -314,4 +314,47 @@ impl VaultState {
         }
         false
     }
+
+    /// Immediately removes a deleted item (and any matching SSH key) from memory for the active session.
+    pub fn remove_item_for_session(&mut self, expected_session_id: u64, id: &str) -> bool {
+        if let Self::Unlocked {
+            session_id,
+            items,
+            keys,
+            ..
+        } = self
+            && *session_id == expected_session_id
+        {
+            items.retain(|i| i.id != id);
+            keys.retain(|k| k.id != id);
+            return true;
+        }
+        false
+    }
+
+    /// Immediately removes a deleted item (and any matching SSH key) from any unlocked session
+    /// belonging to the exact same `(server_url, email)` account (closes lock+re-unlock races).
+    pub fn remove_item_for_account(
+        &mut self,
+        expected_server_url: &str,
+        expected_email: &str,
+        id: &str,
+    ) -> bool {
+        if let Self::Unlocked {
+            server_url,
+            email,
+            items,
+            keys,
+            ..
+        } = self
+            && server_url.trim().trim_end_matches('/')
+                == expected_server_url.trim().trim_end_matches('/')
+            && email.trim().eq_ignore_ascii_case(expected_email.trim())
+        {
+            items.retain(|i| i.id != id);
+            keys.retain(|k| k.id != id);
+            return true;
+        }
+        false
+    }
 }

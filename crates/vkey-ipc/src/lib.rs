@@ -1,4 +1,5 @@
 use hmac::{Hmac, Mac};
+use std::fmt;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -186,7 +187,7 @@ pub enum IpcResponseEnvelope {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum RpcRequest {
     Status,
@@ -221,6 +222,17 @@ pub enum RpcRequest {
         id: String,
         expected_session_id: u64,
     },
+    /// Updates an existing vault item on the server and refreshes local vault state.
+    UpdateVaultItem {
+        expected_session_id: u64,
+        expected_revision_date: Option<String>,
+        item: Box<VaultItem>,
+    },
+    /// Moves a vault item to Trash on the server and refreshes local vault state.
+    DeleteVaultItem {
+        expected_session_id: u64,
+        id: String,
+    },
     ClearCache,
     Logout,
     GetSettings,
@@ -230,6 +242,72 @@ pub enum RpcRequest {
     CheckUpdate,
     ApplyUpdate,
     Shutdown,
+}
+
+impl fmt::Debug for RpcRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status => f.write_str("RpcRequest::Status"),
+            Self::Login {
+                server_url, email, ..
+            } => f
+                .debug_struct("RpcRequest::Login")
+                .field("server_url", server_url)
+                .field("email", email)
+                .field("master_password", &"[REDACTED]")
+                .finish(),
+            Self::UnlockWithPassword { .. } => f.write_str("RpcRequest::UnlockWithPassword([REDACTED])"),
+            Self::UnlockWithHello { hwnd } => f
+                .debug_struct("RpcRequest::UnlockWithHello")
+                .field("hwnd", hwnd)
+                .finish(),
+            Self::Lock => f.write_str("RpcRequest::Lock"),
+            Self::Sync => f.write_str("RpcRequest::Sync"),
+            Self::ListKeys => f.write_str("RpcRequest::ListKeys"),
+            Self::ListVault => f.write_str("RpcRequest::ListVault"),
+            Self::ListVaultForSession { expected_session_id } => f
+                .debug_struct("RpcRequest::ListVaultForSession")
+                .field("expected_session_id", expected_session_id)
+                .finish(),
+            Self::GetVaultItem { id } => f
+                .debug_struct("RpcRequest::GetVaultItem")
+                .field("id", id)
+                .finish(),
+            Self::GetVaultItemForSession {
+                id,
+                expected_session_id,
+            } => f
+                .debug_struct("RpcRequest::GetVaultItemForSession")
+                .field("id", id)
+                .field("expected_session_id", expected_session_id)
+                .finish(),
+            Self::UpdateVaultItem {
+                expected_session_id,
+                expected_revision_date,
+                item,
+            } => f
+                .debug_struct("RpcRequest::UpdateVaultItem")
+                .field("expected_session_id", expected_session_id)
+                .field("expected_revision_date", expected_revision_date)
+                .field("item", item)
+                .finish(),
+            Self::DeleteVaultItem {
+                expected_session_id,
+                id,
+            } => f
+                .debug_struct("RpcRequest::DeleteVaultItem")
+                .field("expected_session_id", expected_session_id)
+                .field("id", id)
+                .finish(),
+            Self::ClearCache => f.write_str("RpcRequest::ClearCache"),
+            Self::Logout => f.write_str("RpcRequest::Logout"),
+            Self::GetSettings => f.write_str("RpcRequest::GetSettings"),
+            Self::UpdateSettings { .. } => f.write_str("RpcRequest::UpdateSettings"),
+            Self::CheckUpdate => f.write_str("RpcRequest::CheckUpdate"),
+            Self::ApplyUpdate => f.write_str("RpcRequest::ApplyUpdate"),
+            Self::Shutdown => f.write_str("RpcRequest::Shutdown"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,14 +1,20 @@
-use crate::crypto::{CryptoError, decrypt_enc_string, decrypt_string};
+use crate::crypto::{CryptoError, decrypt_enc_string, decrypt_string, encrypt_string};
 use crate::kdf::{
     KdfConfig, KdfError, derive_master_key, derive_master_password_hash, stretch_master_key,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64_URL};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL},
+};
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, Url, redirect};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::warn;
-use vkey_core::{SshKeyEntry, UserSymmetricKey, VaultFolder, VaultItem, VaultItemKind};
+use vkey_core::{
+    PasswordHistoryEntry, SshKeyEntry, UserSymmetricKey, VaultFolder, VaultItem, VaultItemKind,
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Bitwarden cipher item type for SSH Keys (`type == 5`).
@@ -32,6 +38,10 @@ pub enum BitwardenError {
     TwoFactorRequired { providers: Vec<String> },
     #[error("invalid server URL: {0}")]
     InvalidUrl(String),
+    #[error("凭据已被其他客户端修改（版本冲突），请先同步后再编辑")]
+    RevisionConflict,
+    #[error("拒绝执行不安全的凭据编辑：{0}")]
+    UnsafeEdit(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +207,15 @@ pub struct RawCipher {
     pub card: Option<RawCard>,
     pub identity: Option<RawIdentity>,
     pub ssh_key: Option<RawSshKey>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub password_history: Vec<RawPasswordHistory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawPasswordHistory {
+    pub password: Option<String>,
+    pub last_used_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,7 +225,7 @@ pub struct RawLogin {
     pub password: Option<String>,
     pub totp: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub uris: Vec<RawLoginUri>,
+    pub uris: Vec<Option<RawLoginUri>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -659,6 +678,493 @@ impl BitwardenClient {
         let sync_data = self.fetch_encrypted_ssh_ciphers(access_token).await?;
         Ok(extract_ssh_keys(sync_data, user_key))
     }
+
+    /// Fetches the raw encrypted cipher JSON object via `GET /api/ciphers/{id}` for lossless patching.
+    pub async fn get_raw_cipher(
+        &self,
+        access_token: &str,
+        cipher_id: &str,
+    ) -> Result<serde_json::Value, BitwardenError> {
+        validate_cipher_id(cipher_id)?;
+        let url = format!("{}/ciphers/{cipher_id}", self.endpoints.api_base);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let raw = resp.text().await.unwrap_or_default();
+            return Err(BitwardenError::Server {
+                status: status.as_u16(),
+                message: sanitize_error_message(&raw),
+            });
+        }
+        let body = resp.text().await?;
+        serde_json::from_str(&body).map_err(|e| BitwardenError::Server {
+            status: status.as_u16(),
+            message: format!("解析 /api/ciphers/{cipher_id} 响应失败: {e}"),
+        })
+    }
+
+    /// Losslessly updates an existing personal Bitwarden cipher via `GET /api/ciphers/{id}` +
+    /// differential patch + `PUT /api/ciphers/{id}` with optimistic concurrency verification.
+    pub async fn update_cipher(
+        &self,
+        access_token: &str,
+        original_item: &VaultItem,
+        updated_item: &VaultItem,
+        user_key: &UserSymmetricKey,
+    ) -> Result<(), BitwardenError> {
+        if original_item.id != updated_item.id || original_item.kind != updated_item.kind {
+            return Err(BitwardenError::UnsafeEdit(
+                "目标凭据 ID 或类型不匹配".into(),
+            ));
+        }
+        validate_cipher_id(&updated_item.id)?;
+        let raw_cipher = self.get_raw_cipher(access_token, &updated_item.id).await?;
+        let now_iso = vkey_core::current_utc_iso8601();
+        let payload = patch_encrypted_cipher_payload(
+            &raw_cipher,
+            original_item,
+            updated_item,
+            user_key,
+            &now_iso,
+        )?;
+        let url = format!("{}/ciphers/{}", self.endpoints.api_base, updated_item.id);
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(access_token)
+            .json(&payload)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let raw = resp.text().await.unwrap_or_default();
+            return Err(BitwardenError::Server {
+                status: status.as_u16(),
+                message: sanitize_error_message(&raw),
+            });
+        }
+        Ok(())
+    }
+
+    /// Moves a cipher to the Bitwarden Trash via `PUT /api/ciphers/{id}/delete`.
+    pub async fn soft_delete_cipher(
+        &self,
+        access_token: &str,
+        cipher_id: &str,
+    ) -> Result<(), BitwardenError> {
+        validate_cipher_id(cipher_id)?;
+        let url = format!("{}/ciphers/{cipher_id}/delete", self.endpoints.api_base);
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let raw = resp.text().await.unwrap_or_default();
+            return Err(BitwardenError::Server {
+                status: status.as_u16(),
+                message: sanitize_error_message(&raw),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn validate_cipher_id(id: &str) -> Result<(), BitwardenError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(BitwardenError::InvalidUrl(format!(
+            "无效的凭据 ID: {id}"
+        )));
+    }
+    Ok(())
+}
+
+fn enc_opt(plain: Option<&str>, key: &UserSymmetricKey) -> Option<String> {
+    plain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| encrypt_string(s, key))
+}
+
+fn enc_opt_preserve_ws(plain: Option<&str>, key: &UserSymmetricKey) -> Option<String> {
+    plain
+        .filter(|s| !s.is_empty())
+        .map(|s| encrypt_string(s, key))
+}
+
+/// Losslessly patches a raw Bitwarden cipher JSON object with only the fields modified
+/// between `original_item` and `updated_item`, preserving all unmodeled fields (`fields`,
+/// `reprompt`, `key`, `attachments`, `login.fido2Credentials`, `login.uris[].match`, etc.),
+/// honoring per-item cipher keys, enforcing optimistic revision concurrency, and maintaining
+/// `passwordHistory` + `login.passwordRevisionDate` when the login password changes.
+pub fn patch_encrypted_cipher_payload(
+    raw_cipher: &serde_json::Value,
+    original_item: &VaultItem,
+    updated_item: &VaultItem,
+    user_key: &UserSymmetricKey,
+    now_iso: &str,
+) -> Result<serde_json::Value, BitwardenError> {
+    if original_item.id != updated_item.id || original_item.kind != updated_item.kind {
+        return Err(BitwardenError::UnsafeEdit(
+            "凭据 ID 或类型不匹配".into(),
+        ));
+    }
+    if updated_item.kind == VaultItemKind::SshKey {
+        return Err(BitwardenError::UnsafeEdit(
+            "不支持通过此处修改 SSH 密钥条目".into(),
+        ));
+    }
+
+    let mut obj = raw_cipher
+        .as_object()
+        .cloned()
+        .ok_or_else(|| BitwardenError::UnsafeEdit("服务端返回的 Cipher 不是合法 JSON 对象".into()))?;
+
+    // Verify cipher identity, type, ownership, and deletion state
+    if obj.get("id").and_then(|v| v.as_str()) != Some(updated_item.id.as_str()) {
+        return Err(BitwardenError::UnsafeEdit("服务端 Cipher ID 不一致".into()));
+    }
+    if obj.get("type").and_then(|v| v.as_u64()) != Some(u64::from(updated_item.kind.to_cipher_type())) {
+        return Err(BitwardenError::UnsafeEdit("服务端 Cipher 类型不一致".into()));
+    }
+    if !obj.get("organizationId").is_none_or(serde_json::Value::is_null) {
+        return Err(BitwardenError::UnsafeEdit(
+            "暂不支持编辑组织共享凭据".into(),
+        ));
+    }
+    if !obj.get("deletedDate").is_none_or(serde_json::Value::is_null) {
+        return Err(BitwardenError::UnsafeEdit(
+            "该凭据已被移至回收站，无法保存修改".into(),
+        ));
+    }
+
+    // Optimistic concurrency check against revisionDate (refuse unguarded PUT without revisionDate)
+    let Some(expected_rev) = original_item
+        .revision_date
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err(BitwardenError::RevisionConflict);
+    };
+    let server_rev = obj.get("revisionDate").and_then(|v| v.as_str());
+    if server_rev != Some(expected_rev) {
+        return Err(BitwardenError::RevisionConflict);
+    }
+    obj.insert(
+        "lastKnownRevisionDate".into(),
+        serde_json::Value::from(expected_rev),
+    );
+
+    // Resolve effective encryption key: preserve per-item `cipher.key` if present
+    let item_key_owned = match obj.get("key").and_then(|v| v.as_str()) {
+        Some(enc_item_key) if !enc_item_key.trim().is_empty() => {
+            let raw = decrypt_enc_string(enc_item_key, user_key).map_err(|_| {
+                BitwardenError::UnsafeEdit("无法解包独立条目密钥，已拒绝写回".into())
+            })?;
+            let k = UserSymmetricKey::from_bytes(&raw).ok_or_else(|| {
+                BitwardenError::UnsafeEdit("独立条目密钥长度无效，已拒绝写回".into())
+            })?;
+            Some(k)
+        }
+        _ => None,
+    };
+    let eff_key = item_key_owned.as_ref().unwrap_or(user_key);
+
+    // Patch top-level fields only when changed
+    if updated_item.name != original_item.name {
+        obj.insert(
+            "name".into(),
+            serde_json::Value::from(encrypt_string(updated_item.name.trim(), eff_key)),
+        );
+    }
+    if updated_item.folder_id != original_item.folder_id {
+        obj.insert(
+            "folderId".into(),
+            match updated_item
+                .folder_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(fid) => serde_json::Value::from(fid),
+                None => serde_json::Value::Null,
+            },
+        );
+    }
+    if updated_item.favorite != original_item.favorite {
+        obj.insert(
+            "favorite".into(),
+            serde_json::Value::from(updated_item.favorite),
+        );
+    }
+    if updated_item.notes != original_item.notes {
+        obj.insert(
+            "notes".into(),
+            match enc_opt_preserve_ws(updated_item.notes.as_deref(), eff_key) {
+                Some(n) => serde_json::Value::from(n),
+                None => serde_json::Value::Null,
+            },
+        );
+    }
+
+    match updated_item.kind {
+        VaultItemKind::Login => {
+            let login_obj = obj
+                .entry("login")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| BitwardenError::UnsafeEdit("login 字段格式异常".into()))?;
+
+            if updated_item.username != original_item.username {
+                login_obj.insert(
+                    "username".into(),
+                    enc_opt(updated_item.username.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            let password_changed = updated_item.password != original_item.password;
+            if password_changed {
+                login_obj.insert(
+                    "password".into(),
+                    enc_opt_preserve_ws(updated_item.password.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+                login_obj.insert(
+                    "passwordRevisionDate".into(),
+                    serde_json::Value::from(now_iso),
+                );
+            }
+            if updated_item.totp_secret != original_item.totp_secret {
+                login_obj.insert(
+                    "totp".into(),
+                    enc_opt(updated_item.totp_secret.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            if updated_item.uris != original_item.uris {
+                if login_obj
+                    .get("uris")
+                    .is_none_or(serde_json::Value::is_null)
+                {
+                    login_obj.insert("uris".into(), serde_json::Value::Array(Vec::new()));
+                }
+                let uris_arr = login_obj
+                    .get_mut("uris")
+                    .and_then(|v| v.as_array_mut())
+                    .ok_or_else(|| BitwardenError::UnsafeEdit("login.uris 字段格式异常".into()))?;
+
+                let first_deleted = !original_item.uris.is_empty()
+                    && updated_item.uris.len() + 1 == original_item.uris.len()
+                    && updated_item.uris == original_item.uris[1..];
+                let first_added = original_item.uris.is_empty() && updated_item.uris.len() == 1;
+                let first_edited = !original_item.uris.is_empty()
+                    && updated_item.uris.len() == original_item.uris.len()
+                    && updated_item.uris[1..] == original_item.uris[1..];
+
+                let compute_enc_uri_checksum = |plain_uri: &str| -> String {
+                    let digest = Sha256::digest(plain_uri.as_bytes());
+                    let b64_digest = B64_STD.encode(digest);
+                    encrypt_string(&b64_digest, eff_key)
+                };
+
+                if first_deleted {
+                    let target_idx = uris_arr
+                        .iter()
+                        .position(|entry| {
+                            entry
+                                .get("uri")
+                                .and_then(|v| v.as_str())
+                                .and_then(|enc| decrypt_string(enc, eff_key).ok())
+                                .is_some_and(|plain| plain.as_str() == original_item.uris[0].as_str())
+                        })
+                        .ok_or_else(|| {
+                            BitwardenError::UnsafeEdit("无法定位原始 URI 条目，已拒绝删除".into())
+                        })?;
+                    uris_arr.remove(target_idx);
+                } else if first_added {
+                    let new_uri = updated_item.uris[0].trim();
+                    if !new_uri.is_empty() {
+                        uris_arr.insert(
+                            0,
+                            serde_json::json!({
+                                "uri": encrypt_string(new_uri, eff_key),
+                                "uriChecksum": compute_enc_uri_checksum(new_uri),
+                                "match": serde_json::Value::Null,
+                            }),
+                        );
+                    }
+                } else if first_edited {
+                    let new_uri = updated_item.uris[0].trim();
+                    if !new_uri.is_empty() {
+                        let target_idx = uris_arr
+                            .iter()
+                            .position(|entry| {
+                                entry
+                                    .get("uri")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|enc| decrypt_string(enc, eff_key).ok())
+                                    .is_some_and(|plain| {
+                                        plain.as_str() == original_item.uris[0].as_str()
+                                    })
+                            })
+                            .ok_or_else(|| {
+                                BitwardenError::UnsafeEdit(
+                                    "无法定位原始 URI 条目，已拒绝修改".into(),
+                                )
+                            })?;
+                        let first_obj = uris_arr[target_idx].as_object_mut().ok_or_else(|| {
+                            BitwardenError::UnsafeEdit("login.uris 元素格式异常".into())
+                        })?;
+                        first_obj.insert(
+                            "uri".into(),
+                            serde_json::Value::from(encrypt_string(new_uri, eff_key)),
+                        );
+                        first_obj.insert(
+                            "uriChecksum".into(),
+                            serde_json::Value::from(compute_enc_uri_checksum(new_uri)),
+                        );
+                    }
+                } else {
+                    return Err(BitwardenError::UnsafeEdit(
+                        "不支持的 URI 列表变更模式，已拒绝写回".into(),
+                    ));
+                }
+            }
+
+            // Maintain passwordHistory when password actually changed and old password was non-empty
+            if password_changed
+                && let Some(old_pw) = original_item.password.as_deref().filter(|s| !s.is_empty())
+            {
+                let mut hist = obj
+                    .get("passwordHistory")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                hist.insert(
+                    0,
+                    serde_json::json!({
+                        "password": encrypt_string(old_pw, eff_key),
+                        "lastUsedDate": now_iso,
+                    }),
+                );
+                hist.truncate(5);
+                obj.insert("passwordHistory".into(), serde_json::Value::Array(hist));
+            }
+        }
+        VaultItemKind::Card => {
+            let card_obj = obj
+                .entry("card")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| BitwardenError::UnsafeEdit("card 字段格式异常".into()))?;
+            if updated_item.cardholder_name != original_item.cardholder_name {
+                card_obj.insert(
+                    "cardholderName".into(),
+                    enc_opt(updated_item.cardholder_name.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            if updated_item.card_brand != original_item.card_brand {
+                card_obj.insert(
+                    "brand".into(),
+                    enc_opt(updated_item.card_brand.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            if updated_item.card_number != original_item.card_number {
+                card_obj.insert(
+                    "number".into(),
+                    enc_opt(updated_item.card_number.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            if updated_item.card_exp_month != original_item.card_exp_month {
+                card_obj.insert(
+                    "expMonth".into(),
+                    enc_opt(updated_item.card_exp_month.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            if updated_item.card_exp_year != original_item.card_exp_year {
+                card_obj.insert(
+                    "expYear".into(),
+                    enc_opt(updated_item.card_exp_year.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            if updated_item.card_code != original_item.card_code {
+                card_obj.insert(
+                    "code".into(),
+                    enc_opt(updated_item.card_code.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+        }
+        VaultItemKind::Identity => {
+            let ident_obj = obj
+                .entry("identity")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| BitwardenError::UnsafeEdit("identity 字段格式异常".into()))?;
+            if updated_item.identity_full_name != original_item.identity_full_name {
+                let (first, last) = match updated_item.identity_full_name.as_deref().map(str::trim) {
+                    Some(full) if !full.is_empty() => match full.split_once(' ') {
+                        Some((f, l)) => (Some(f), Some(l.trim())),
+                        None => (Some(full), None),
+                    },
+                    _ => (None, None),
+                };
+                ident_obj.insert(
+                    "firstName".into(),
+                    enc_opt(first, eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+                ident_obj.insert(
+                    "lastName".into(),
+                    enc_opt(last, eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            if updated_item.identity_email != original_item.identity_email {
+                ident_obj.insert(
+                    "email".into(),
+                    enc_opt(updated_item.identity_email.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            if updated_item.identity_phone != original_item.identity_phone {
+                ident_obj.insert(
+                    "phone".into(),
+                    enc_opt(updated_item.identity_phone.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+            if updated_item.identity_company != original_item.identity_company {
+                ident_obj.insert(
+                    "company".into(),
+                    enc_opt(updated_item.identity_company.as_deref(), eff_key)
+                        .map_or(serde_json::Value::Null, serde_json::Value::from),
+                );
+            }
+        }
+        VaultItemKind::SecureNote | VaultItemKind::SshKey => {}
+    }
+
+    Ok(serde_json::Value::Object(obj))
 }
 
 fn dec_opt(enc: Option<&str>, key: &UserSymmetricKey) -> Option<String> {
@@ -713,6 +1219,18 @@ pub fn extract_vault_data(
         let name = dec_opt(cipher.name.as_deref(), eff_key).unwrap_or_else(|| cipher.id.clone());
         let notes = dec_opt(cipher.notes.as_deref(), eff_key);
 
+        let password_history: Vec<PasswordHistoryEntry> = cipher
+            .password_history
+            .into_iter()
+            .filter_map(|h| {
+                let password = dec_opt(h.password.as_deref(), eff_key)?;
+                Some(PasswordHistoryEntry {
+                    password,
+                    last_used_date: h.last_used_date,
+                })
+            })
+            .collect();
+
         let mut item = VaultItem {
             id: cipher.id.clone(),
             kind,
@@ -725,6 +1243,7 @@ pub fn extract_vault_data(
             password: None,
             totp_secret: None,
             uris: Vec::new(),
+            password_history,
             cardholder_name: None,
             card_brand: None,
             card_number: None,
@@ -749,6 +1268,7 @@ pub fn extract_vault_data(
                     item.uris = login
                         .uris
                         .into_iter()
+                        .flatten()
                         .filter_map(|u| dec_opt(u.uri.as_deref(), eff_key))
                         .collect();
                 }
@@ -878,6 +1398,7 @@ mod tests {
                     card: None,
                     identity: None,
                     ssh_key: None,
+                    password_history: vec![],
                 },
                 RawCipher {
                     id: "ssh-deleted".into(),
@@ -898,6 +1419,7 @@ mod tests {
                         public_key: None,
                         key_fingerprint: None,
                     }),
+                    password_history: vec![],
                 },
                 RawCipher {
                     id: "ssh-live".into(),
@@ -918,6 +1440,7 @@ mod tests {
                         public_key: None,
                         key_fingerprint: None,
                     }),
+                    password_history: vec![],
                 },
             ],
         };
@@ -955,6 +1478,7 @@ mod tests {
                     public_key: None,
                     key_fingerprint: None,
                 }),
+                password_history: vec![],
             }],
         };
         let item_entries = extract_ssh_keys(item_sync, &key);
@@ -1160,6 +1684,256 @@ mod tests {
         })
         .await
         .expect("refresh_access_token test timed out");
+    }
+
+    #[test]
+    fn lossless_cipher_patch_preserves_unmodeled_fields_item_key_and_history() {
+        let user_key = UserSymmetricKey::from_bytes(&[0x55u8; 64]).unwrap();
+        let item_key = UserSymmetricKey::from_bytes(&[0x77u8; 64]).unwrap();
+        let wrapped_item_key = encrypt_for_test(&*item_key.to_bytes(), &user_key, [0xAAu8; 16]);
+
+        let raw_cipher = serde_json::json!({
+            "id": "cipher-123",
+            "type": 1,
+            "organizationId": null,
+            "folderId": "folder-1",
+            "favorite": true,
+            "revisionDate": "2026-12-18T14:32:00Z",
+            "deletedDate": null,
+            "reprompt": 1,
+            "key": wrapped_item_key,
+            "name": encrypt_for_test(b"GitHub Enterprise", &item_key, [1u8; 16]),
+            "notes": encrypt_for_test(b"YubiKey 5C", &item_key, [2u8; 16]),
+            "fields": [{"name": "enc-field", "value": "enc-val", "type": 0}],
+            "attachments": [{"id": "att-1", "key": "enc-att-key"}],
+            "login": {
+                "username": encrypt_for_test(b"chen.lin@studio.dev", &item_key, [3u8; 16]),
+                "password": encrypt_for_test(b"OldSecret#1234", &item_key, [4u8; 16]),
+                "totp": encrypt_for_test(b"JBSWY3DPEHPK3PXP", &item_key, [5u8; 16]),
+                "autofillOnPageLoad": true,
+                "fido2Credentials": [{"credentialId": "passkey-1"}],
+                "uris": [
+                    {"uri": encrypt_for_test(b"https://github.com/login", &item_key, [6u8; 16]), "match": 3, "uriChecksum": "chk-1"}
+                ]
+            },
+            "passwordHistory": []
+        });
+
+        let original = VaultItem {
+            id: "cipher-123".into(),
+            kind: VaultItemKind::Login,
+            name: "GitHub Enterprise".into(),
+            folder_id: Some("folder-1".into()),
+            favorite: true,
+            revision_date: Some("2026-12-18T14:32:00Z".into()),
+            notes: Some("YubiKey 5C".into()),
+            username: Some("chen.lin@studio.dev".into()),
+            password: Some("OldSecret#1234".into()),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
+            uris: vec!["https://github.com/login".into()],
+            password_history: vec![],
+            cardholder_name: None,
+            card_brand: None,
+            card_number: None,
+            card_exp_month: None,
+            card_exp_year: None,
+            card_code: None,
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: None,
+            ssh_fingerprint: None,
+            ssh_public_key: None,
+        };
+
+        let mut updated = original.clone();
+        updated.name = "GitHub Enterprise Prod".into();
+        updated.password = Some("NewSecret#567890".into());
+
+        let patched = patch_encrypted_cipher_payload(
+            &raw_cipher,
+            &original,
+            &updated,
+            &user_key,
+            "2026-12-31T12:00:00Z",
+        )
+        .unwrap();
+
+        // All unmodeled fields preserved verbatim
+        assert_eq!(patched["reprompt"].as_u64(), Some(1));
+        assert_eq!(patched["key"], raw_cipher["key"]);
+        assert_eq!(patched["fields"], raw_cipher["fields"]);
+        assert_eq!(patched["attachments"], raw_cipher["attachments"]);
+        assert_eq!(
+            patched["login"]["fido2Credentials"],
+            raw_cipher["login"]["fido2Credentials"]
+        );
+        assert_eq!(patched["login"]["autofillOnPageLoad"].as_bool(), Some(true));
+        assert_eq!(patched["login"]["uris"][0]["match"].as_u64(), Some(3));
+        assert_eq!(
+            patched["login"]["uris"][0]["uriChecksum"].as_str(),
+            Some("chk-1")
+        );
+        // Untouched encrypted fields keep exact original ciphertext
+        assert_eq!(patched["notes"], raw_cipher["notes"]);
+        assert_eq!(patched["login"]["username"], raw_cipher["login"]["username"]);
+        // Modified fields encrypted with per-item key (NOT user_key!)
+        assert_eq!(
+            decrypt_string(patched["name"].as_str().unwrap(), &item_key)
+                .unwrap()
+                .as_str(),
+            "GitHub Enterprise Prod"
+        );
+        assert_eq!(
+            decrypt_string(patched["login"]["password"].as_str().unwrap(), &item_key)
+                .unwrap()
+                .as_str(),
+            "NewSecret#567890"
+        );
+        assert!(decrypt_string(patched["name"].as_str().unwrap(), &user_key).is_err());
+        // Password history automatically appended & passwordRevisionDate updated
+        assert_eq!(
+            patched["login"]["passwordRevisionDate"].as_str(),
+            Some("2026-12-31T12:00:00Z")
+        );
+        assert_eq!(
+            decrypt_string(
+                patched["passwordHistory"][0]["password"].as_str().unwrap(),
+                &item_key
+            )
+            .unwrap()
+            .as_str(),
+            "OldSecret#1234"
+        );
+
+        // Revision conflict rejected (both mismatch and missing revisionDate)
+        let mut stale_orig = original.clone();
+        stale_orig.revision_date = Some("2026-01-01T00:00:00Z".into());
+        assert!(matches!(
+            patch_encrypted_cipher_payload(
+                &raw_cipher,
+                &stale_orig,
+                &updated,
+                &user_key,
+                "2026-12-31T12:00:00Z",
+            ),
+            Err(BitwardenError::RevisionConflict)
+        ));
+        let mut missing_rev_orig = original.clone();
+        missing_rev_orig.revision_date = None;
+        assert!(matches!(
+            patch_encrypted_cipher_payload(
+                &raw_cipher,
+                &missing_rev_orig,
+                &updated,
+                &user_key,
+                "2026-12-31T12:00:00Z",
+            ),
+            Err(BitwardenError::RevisionConflict)
+        ));
+
+        // URI edit updates uriChecksum with Bitwarden Base64(SHA-256(uri));
+        // multi-URI with leading null entry locates exact decrypted index instead of clobbering index 0.
+        let mut multi_raw = raw_cipher.clone();
+        multi_raw["login"]["uris"] = serde_json::json!([
+            {"uri": null, "match": 0},
+            {"uri": encrypt_for_test(b"https://a.example", &item_key, [6u8; 16]), "match": 1, "uriChecksum": encrypt_for_test(b"old-chk", &item_key, [7u8; 16])},
+            {"uri": encrypt_for_test(b"https://b.example", &item_key, [8u8; 16]), "match": 2},
+            {"uri": encrypt_for_test(b"https://c.example", &item_key, [9u8; 16]), "match": 3}
+        ]);
+        let mut multi_orig = original.clone();
+        multi_orig.uris = vec![
+            "https://a.example".into(),
+            "https://b.example".into(),
+            "https://c.example".into(),
+        ];
+
+        // Case A: delete first visible URI ("a") -> removes index 1, leaving [null(0), B(2), C(3)]
+        let mut multi_del = multi_orig.clone();
+        multi_del.uris = vec!["https://b.example".into(), "https://c.example".into()];
+        let del_patched = patch_encrypted_cipher_payload(
+            &multi_raw,
+            &multi_orig,
+            &multi_del,
+            &user_key,
+            "2026-12-31T12:00:00Z",
+        )
+        .unwrap();
+        let del_uris = del_patched["login"]["uris"].as_array().unwrap();
+        assert_eq!(del_uris.len(), 3);
+        assert!(del_uris[0]["uri"].is_null());
+        assert_eq!(del_uris[1]["match"].as_u64(), Some(2));
+        assert_eq!(del_uris[2]["match"].as_u64(), Some(3));
+
+        // Case B: edit first visible URI -> updates index 1 and computes exact Base64(SHA-256(uri)) checksum
+        let mut multi_edit = multi_orig.clone();
+        multi_edit.uris[0] = "https://a2.example".into();
+        let edit_patched = patch_encrypted_cipher_payload(
+            &multi_raw,
+            &multi_orig,
+            &multi_edit,
+            &user_key,
+            "2026-12-31T12:00:00Z",
+        )
+        .unwrap();
+        let expected_chk = B64_STD.encode(Sha256::digest(b"https://a2.example"));
+        let new_chk = decrypt_string(
+            edit_patched["login"]["uris"][1]["uriChecksum"]
+                .as_str()
+                .unwrap(),
+            &item_key,
+        )
+        .unwrap();
+        assert_eq!(new_chk.as_str(), expected_chk);
+        assert!(edit_patched["login"]["uris"][0]["uri"].is_null());
+
+        // Case C: `login.uris: null` allows adding a new URI with valid Base64(SHA-256) checksum
+        let mut null_uris_raw = raw_cipher.clone();
+        null_uris_raw["login"]["uris"] = serde_json::Value::Null;
+        let mut null_uris_orig = original.clone();
+        null_uris_orig.uris = vec![];
+        let mut null_uris_upd = null_uris_orig.clone();
+        null_uris_upd.uris = vec!["https://added.example".into()];
+        let null_patched = patch_encrypted_cipher_payload(
+            &null_uris_raw,
+            &null_uris_orig,
+            &null_uris_upd,
+            &user_key,
+            "2026-12-31T12:00:00Z",
+        )
+        .unwrap();
+        let added_arr = null_patched["login"]["uris"].as_array().unwrap();
+        assert_eq!(added_arr.len(), 1);
+        let added_chk = decrypt_string(
+            added_arr[0]["uriChecksum"].as_str().unwrap(),
+            &item_key,
+        )
+        .unwrap();
+        assert_eq!(
+            added_chk.as_str(),
+            B64_STD.encode(Sha256::digest(b"https://added.example"))
+        );
+        // Case D: `SyncResponse` deserializes literal `null` elements inside `login.uris`
+        let raw_sync_with_null_uri = serde_json::json!({
+            "folders": [],
+            "ciphers": [{
+                "id": "null-uri-elem",
+                "type": 1,
+                "name": encrypt_for_test(b"NullUriTest", &user_key, [10u8; 16]),
+                "login": {
+                    "uris": [
+                        null,
+                        {"uri": null},
+                        {"uri": encrypt_for_test(b"https://valid.example", &user_key, [11u8; 16])}
+                    ]
+                }
+            }]
+        });
+        let parsed_sync: SyncResponse = serde_json::from_value(raw_sync_with_null_uri).unwrap();
+        let (_f, parsed_items, _k) = extract_vault_data(parsed_sync, &user_key);
+        assert_eq!(parsed_items.len(), 1);
+        assert_eq!(parsed_items[0].uris, vec!["https://valid.example"]);
     }
 
     mod rand_core_compat {

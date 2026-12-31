@@ -10,6 +10,7 @@ mod screen_vault;
 mod theme;
 
 use rune::{AppSpec, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, TextEdit, Tx, Waker};
+use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use theme::Palette;
@@ -21,7 +22,7 @@ use vkey_core::config::{
 use vkey_core::{UiLayoutPrefs, VaultFolder, VaultItem, VaultItemKind, VaultItemSummary, VkeyConfig};
 use vkey_ipc::{DaemonStatus, RpcRequest, RpcResponse, SecretString, control_pipe_name, send_ctl_request};
 use vkey_win::pipe::current_user_sid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const COPY_TOAST_TTL: Duration = Duration::from_secs(3);
 pub(crate) const UI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -129,6 +130,8 @@ pub(crate) enum AsyncRpcKind {
     Login,
     HelloUnlock,
     Sync,
+    UpdateItem,
+    DeleteItem,
     CheckUpdate,
     ApplyUpdate,
     BackgroundStatus,
@@ -162,6 +165,199 @@ pub enum VaultFilter {
     Favorites,
     Kind(VaultItemKind),
     Folder(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VaultSort {
+    #[default]
+    Recent,
+    NameAsc,
+    NameDesc,
+}
+
+impl VaultSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "最近修改",
+            Self::NameAsc => "名称 A-Z",
+            Self::NameDesc => "名称 Z-A",
+        }
+    }
+}
+
+pub(crate) struct VaultEditDraft {
+    pub(crate) session_id: u64,
+    pub(crate) item_id: String,
+    pub(crate) kind: VaultItemKind,
+    pub(crate) original_revision_date: Option<String>,
+    pub(crate) name: TextEdit,
+    pub(crate) folder_id: Option<String>,
+    pub(crate) folder_dropdown_open: bool,
+    pub(crate) username: TextEdit,
+    pub(crate) password: TextEdit,
+    pub(crate) password_revealed: bool,
+    pub(crate) totp_secret: TextEdit,
+    pub(crate) uri: TextEdit,
+    pub(crate) notes: TextEdit,
+    pub(crate) cardholder_name: TextEdit,
+    pub(crate) card_brand: TextEdit,
+    pub(crate) card_number: TextEdit,
+    pub(crate) card_exp_month: TextEdit,
+    pub(crate) card_exp_year: TextEdit,
+    pub(crate) card_code: TextEdit,
+    pub(crate) identity_full_name: TextEdit,
+    pub(crate) identity_email: TextEdit,
+    pub(crate) identity_phone: TextEdit,
+    pub(crate) identity_company: TextEdit,
+}
+
+impl VaultEditDraft {
+    pub(crate) fn from_item(session_id: u64, item: &VaultItem) -> Self {
+        let mut notes = TextEdit::new(item.notes.as_deref().unwrap_or(""));
+        notes.set_single_line(false);
+        Self {
+            session_id,
+            item_id: item.id.clone(),
+            kind: item.kind,
+            original_revision_date: item.revision_date.clone(),
+            name: single_line_edit(&item.name, false),
+            folder_id: item.folder_id.clone(),
+            folder_dropdown_open: false,
+            username: single_line_edit(item.username.as_deref().unwrap_or(""), false),
+            password: single_line_edit(item.password.as_deref().unwrap_or(""), true),
+            password_revealed: false,
+            totp_secret: single_line_edit(item.totp_secret.as_deref().unwrap_or(""), false),
+            uri: single_line_edit(item.uris.first().map(String::as_str).unwrap_or(""), false),
+            notes,
+            cardholder_name: single_line_edit(item.cardholder_name.as_deref().unwrap_or(""), false),
+            card_brand: single_line_edit(item.card_brand.as_deref().unwrap_or(""), false),
+            card_number: single_line_edit(item.card_number.as_deref().unwrap_or(""), false),
+            card_exp_month: single_line_edit(item.card_exp_month.as_deref().unwrap_or(""), false),
+            card_exp_year: single_line_edit(item.card_exp_year.as_deref().unwrap_or(""), false),
+            card_code: single_line_edit(item.card_code.as_deref().unwrap_or(""), true),
+            identity_full_name: single_line_edit(
+                item.identity_full_name.as_deref().unwrap_or(""),
+                false,
+            ),
+            identity_email: single_line_edit(item.identity_email.as_deref().unwrap_or(""), false),
+            identity_phone: single_line_edit(item.identity_phone.as_deref().unwrap_or(""), false),
+            identity_company: single_line_edit(
+                item.identity_company.as_deref().unwrap_or(""),
+                false,
+            ),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for ed in [
+            &mut self.name,
+            &mut self.username,
+            &mut self.password,
+            &mut self.totp_secret,
+            &mut self.uri,
+            &mut self.notes,
+            &mut self.cardholder_name,
+            &mut self.card_brand,
+            &mut self.card_number,
+            &mut self.card_exp_month,
+            &mut self.card_exp_year,
+            &mut self.card_code,
+            &mut self.identity_full_name,
+            &mut self.identity_email,
+            &mut self.identity_phone,
+            &mut self.identity_company,
+        ] {
+            ed.text.zeroize();
+            ed.clear();
+        }
+    }
+
+    pub(crate) fn to_updated_item(&self, original: &VaultItem) -> VaultItem {
+        let opt_trim_if_changed = |edited: &str, orig: Option<&str>| -> Option<String> {
+            if edited == orig.unwrap_or("") {
+                return orig.map(ToOwned::to_owned);
+            }
+            let t = edited.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        let opt_raw = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        let mut updated = original.clone();
+        updated.name = if self.name.text == original.name {
+            original.name.clone()
+        } else {
+            self.name.text.trim().to_string()
+        };
+        updated.folder_id = self.folder_id.clone().filter(|f| !f.trim().is_empty());
+        updated.notes = opt_raw(&self.notes.text);
+        match self.kind {
+            VaultItemKind::Login => {
+                updated.username = opt_trim_if_changed(&self.username.text, original.username.as_deref());
+                updated.password = opt_raw(&self.password.text);
+                updated.totp_secret =
+                    opt_trim_if_changed(&self.totp_secret.text, original.totp_secret.as_deref());
+                let orig_first = original.uris.first().map(String::as_str);
+                if self.uri.text == orig_first.unwrap_or("") {
+                    updated.uris = original.uris.clone();
+                } else {
+                    let mut uris = Vec::new();
+                    let trimmed_uri = self.uri.text.trim();
+                    if !trimmed_uri.is_empty() {
+                        uris.push(trimmed_uri.to_string());
+                    }
+                    if original.uris.len() > 1 {
+                        uris.extend(original.uris.iter().skip(1).cloned());
+                    }
+                    updated.uris = uris;
+                }
+            }
+            VaultItemKind::Card => {
+                updated.cardholder_name = opt_trim_if_changed(
+                    &self.cardholder_name.text,
+                    original.cardholder_name.as_deref(),
+                );
+                updated.card_brand =
+                    opt_trim_if_changed(&self.card_brand.text, original.card_brand.as_deref());
+                updated.card_number =
+                    opt_trim_if_changed(&self.card_number.text, original.card_number.as_deref());
+                updated.card_exp_month = opt_trim_if_changed(
+                    &self.card_exp_month.text,
+                    original.card_exp_month.as_deref(),
+                );
+                updated.card_exp_year = opt_trim_if_changed(
+                    &self.card_exp_year.text,
+                    original.card_exp_year.as_deref(),
+                );
+                updated.card_code =
+                    opt_trim_if_changed(&self.card_code.text, original.card_code.as_deref());
+            }
+            VaultItemKind::Identity => {
+                updated.identity_full_name = opt_trim_if_changed(
+                    &self.identity_full_name.text,
+                    original.identity_full_name.as_deref(),
+                );
+                updated.identity_email = opt_trim_if_changed(
+                    &self.identity_email.text,
+                    original.identity_email.as_deref(),
+                );
+                updated.identity_phone = opt_trim_if_changed(
+                    &self.identity_phone.text,
+                    original.identity_phone.as_deref(),
+                );
+                updated.identity_company = opt_trim_if_changed(
+                    &self.identity_company.text,
+                    original.identity_company.as_deref(),
+                );
+            }
+            VaultItemKind::SecureNote | VaultItemKind::SshKey => {}
+        }
+        updated
+    }
+}
+
+impl Drop for VaultEditDraft {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 pub(crate) fn single_line_edit(initial: &str, secure: bool) -> TextEdit {
@@ -277,8 +473,17 @@ pub struct UiState {
     pub(crate) folders: Vec<VaultFolder>,
     pub(crate) items: Vec<VaultItemSummary>,
     pub(crate) filter: VaultFilter,
+    pub(crate) vault_sort: VaultSort,
+    pub(crate) sort_dropdown_open: bool,
     pub(crate) selected_item_id: Option<String>,
     pub(crate) selected_detail: Option<VaultItem>,
+    pub(crate) edit_draft: Option<VaultEditDraft>,
+    /// Inert fallback sink for delayed/stale edit events arriving after `edit_draft` is cleared;
+    /// zeroized and cleared on every watchdog tick and never read or persisted.
+    pub(crate) stale_edit_sink: TextEdit,
+    pub(crate) confirm_delete_item: bool,
+    pub(crate) password_history_open: bool,
+    pub(crate) revealed_history_indices: HashSet<usize>,
     pub(crate) search_input: TextEdit,
     pub(crate) last_search_query: String,
     pub(crate) detail_password_revealed: bool,
@@ -371,8 +576,15 @@ impl Default for UiState {
             folders: Vec::new(),
             items: Vec::new(),
             filter: VaultFilter::All,
+            vault_sort: VaultSort::Recent,
+            sort_dropdown_open: false,
             selected_item_id: None,
             selected_detail: None,
+            edit_draft: None,
+            stale_edit_sink: single_line_edit("", false),
+            confirm_delete_item: false,
+            password_history_open: false,
+            revealed_history_indices: HashSet::new(),
             search_input: single_line_edit("", false),
             last_search_query: String::new(),
             detail_password_revealed: false,
@@ -510,6 +722,145 @@ impl UiState {
         self.copy_toast.as_ref().map(|(msg, _)| msg.as_str())
     }
 
+    pub(crate) fn edit_draft_field_mut(
+        &mut self,
+        select: impl FnOnce(&mut VaultEditDraft) -> &mut TextEdit,
+    ) -> &mut TextEdit {
+        if let Some(draft) = self.edit_draft.as_mut() {
+            select(draft)
+        } else {
+            self.stale_edit_sink.text.zeroize();
+            self.stale_edit_sink.clear();
+            &mut self.stale_edit_sink
+        }
+    }
+
+    pub(crate) fn cancel_edit(&mut self) {
+        if let Some(mut draft) = self.edit_draft.take() {
+            draft.clear();
+        }
+        self.stale_edit_sink.text.zeroize();
+        self.stale_edit_sink.clear();
+    }
+
+    pub(crate) fn start_edit_selected(&mut self) {
+        if self.busy_label.is_some() || self.is_update_handoff_active() {
+            return;
+        }
+        if !self.verify_active_session() {
+            return;
+        }
+        let Some(session_id) = self.active_session_id else {
+            self.wipe_vault_view();
+            return;
+        };
+        let Some(item) = self.selected_detail.as_ref() else {
+            return;
+        };
+        if item.kind == VaultItemKind::SshKey {
+            self.banner = Some((
+                true,
+                "SSH 密钥条目暂不支持原地编辑，请使用 Bitwarden 官方客户端修改".into(),
+            ));
+            return;
+        }
+        self.confirm_delete_item = false;
+        self.password_history_open = false;
+        self.revealed_history_indices.clear();
+        self.sort_dropdown_open = false;
+        self.banner = None;
+        self.edit_draft = Some(VaultEditDraft::from_item(session_id, item));
+    }
+
+    pub(crate) fn regenerate_draft_password(&mut self) {
+        let Some(draft) = self.edit_draft.as_mut() else {
+            return;
+        };
+        let generated = vkey_core::generate_strong_password(18);
+        let revealed = draft.password_revealed;
+        draft.password.text.zeroize();
+        draft.password.clear();
+        let mut ed = single_line_edit(&generated, true);
+        ed.set_revealed(revealed);
+        draft.password = ed;
+    }
+
+    pub(crate) fn save_edit(&mut self) {
+        if self.busy_label.is_some() || self.is_update_handoff_active() {
+            return;
+        }
+        let Some(expected_session_id) = self.active_session_id else {
+            self.wipe_vault_view();
+            return;
+        };
+        let (Some(draft), Some(original)) = (self.edit_draft.as_ref(), self.selected_detail.as_ref())
+        else {
+            return;
+        };
+        if draft.session_id != expected_session_id
+            || draft.item_id != original.id
+            || draft.kind != original.kind
+        {
+            self.cancel_edit();
+            self.banner = Some((true, "编辑会话或目标凭据已变更，已安全取消本次保存".into()));
+            return;
+        }
+        if draft.original_revision_date != original.revision_date {
+            self.banner = Some((
+                true,
+                "该凭据在编辑期间已被更新（版本冲突），请取消并重新加载最新内容后再编辑".into(),
+            ));
+            return;
+        }
+        if draft.name.text.trim().is_empty() {
+            self.banner = Some((true, "凭据名称不能为空".into()));
+            return;
+        }
+        let expected_revision_date = draft.original_revision_date.clone();
+        let updated = draft.to_updated_item(original);
+        self.spawn_async_rpc(
+            "正在保存凭据修改…",
+            AsyncRpcKind::UpdateItem,
+            RpcRequest::UpdateVaultItem {
+                expected_session_id,
+                expected_revision_date,
+                item: Box::new(updated),
+            },
+        );
+    }
+
+    pub(crate) fn do_delete_selected(&mut self) {
+        if self.busy_label.is_some() || self.is_update_handoff_active() {
+            return;
+        }
+        let Some(expected_session_id) = self.active_session_id else {
+            self.wipe_vault_view();
+            return;
+        };
+        let Some(id) = self.selected_item_id.clone() else {
+            return;
+        };
+        self.confirm_delete_item = false;
+        self.cancel_edit();
+        self.spawn_async_rpc(
+            "正在移至回收站…",
+            AsyncRpcKind::DeleteItem,
+            RpcRequest::DeleteVaultItem {
+                expected_session_id,
+                id,
+            },
+        );
+    }
+
+    pub(crate) fn open_external_uri(&mut self, raw_uri: &str) {
+        if !self.verify_active_session() {
+            return;
+        }
+        if let Err(err) = vkey_win::open_external_url(raw_uri) {
+            self.banner = Some((true, format!("无法打开网址：{err}")));
+        }
+    }
+
     pub(crate) fn clear_sensitive_inputs(&mut self) {
         self.password_input.clear();
         self.password_input = single_line_edit("", true);
@@ -556,6 +907,11 @@ impl UiState {
             if self.screen == Screen::Vault && target != Screen::Vault {
                 self.detail_password_revealed = false;
                 self.copy_toast = None;
+                self.cancel_edit();
+                self.confirm_delete_item = false;
+                self.password_history_open = false;
+                self.revealed_history_indices.clear();
+                self.sort_dropdown_open = false;
                 self.cancel_vault_splitter_drag();
             }
             self.screen = target;
@@ -950,6 +1306,11 @@ impl UiState {
         self.last_search_query.clear();
         self.detail_password_revealed = false;
         self.copy_toast = None;
+        self.cancel_edit();
+        self.confirm_delete_item = false;
+        self.password_history_open = false;
+        self.revealed_history_indices.clear();
+        self.sort_dropdown_open = false;
         self.confirm_clear_cache = false;
         self.confirm_logout = false;
         self.last_sync_error = false;
@@ -975,6 +1336,7 @@ impl UiState {
                 self.vault_view_cleared_for_update = false;
                 self.selected_detail = None;
                 self.detail_password_revealed = false;
+                self.revealed_history_indices.clear();
                 self.ensure_valid_filter();
                 self.ensure_valid_selection()
             }
@@ -1058,6 +1420,8 @@ impl UiState {
                     if self.active_session_id != st.session_id {
                         self.selected_detail = None;
                         self.detail_password_revealed = false;
+                        self.revealed_history_indices.clear();
+                        self.cancel_edit();
                     }
                     self.active_session_id = st.session_id;
                     if self.screen == Screen::Unlock {
@@ -1106,7 +1470,8 @@ impl UiState {
 
     pub(crate) fn filtered_items(&self) -> Vec<&VaultItemSummary> {
         let q = self.search_input.text.trim().to_lowercase();
-        self.items
+        let mut list: Vec<&VaultItemSummary> = self
+            .items
             .iter()
             .filter(|item| match &self.filter {
                 VaultFilter::All => true,
@@ -1120,7 +1485,19 @@ impl UiState {
                 }
                 item.name.to_lowercase().contains(&q) || item.subtitle.to_lowercase().contains(&q)
             })
-            .collect()
+            .collect();
+        match self.vault_sort {
+            VaultSort::Recent => {
+                list.sort_by(|a, b| b.revision_date.cmp(&a.revision_date));
+            }
+            VaultSort::NameAsc => {
+                list.sort_by_key(|a| a.name.to_lowercase());
+            }
+            VaultSort::NameDesc => {
+                list.sort_by_key(|a| std::cmp::Reverse(a.name.to_lowercase()));
+            }
+        }
+        list
     }
 
     pub(crate) fn filter_title(&self) -> String {
@@ -1152,6 +1529,10 @@ impl UiState {
             self.selected_detail = None;
             self.detail_password_revealed = false;
             self.copy_toast = None;
+            self.cancel_edit();
+            self.confirm_delete_item = false;
+            self.password_history_open = false;
+            self.revealed_history_indices.clear();
         }
         self.load_selected_detail()
     }
@@ -1161,6 +1542,11 @@ impl UiState {
         self.selected_detail = None;
         self.detail_password_revealed = false;
         self.copy_toast = None;
+        self.cancel_edit();
+        self.confirm_delete_item = false;
+        self.password_history_open = false;
+        self.revealed_history_indices.clear();
+        self.sort_dropdown_open = false;
         self.load_selected_detail();
     }
 
@@ -1185,6 +1571,7 @@ impl UiState {
         }) {
             Ok(RpcResponse::VaultItem(item)) => {
                 self.selected_detail = Some(item);
+                self.revealed_history_indices.clear();
                 true
             }
             Ok(RpcResponse::Error { message }) | Err(message) => {
@@ -1400,6 +1787,15 @@ impl UiState {
                     self.refresh_from_daemon();
                 }
                 Ok(RpcResponse::Error { message }) | Err(message) => {
+                    if message.contains("服务端已移至回收站") {
+                        self.confirm_delete_item = false;
+                        self.cancel_edit();
+                        self.selected_item_id = None;
+                        self.selected_detail = None;
+                        self.detail_password_revealed = false;
+                        self.revealed_history_indices.clear();
+                        self.refresh_preserving_active_session(true);
+                    }
                     self.banner = Some((true, message));
                 }
                 _ => {}
@@ -1442,6 +1838,61 @@ impl UiState {
                     }
                 }
             },
+            AsyncRpcKind::UpdateItem => match ev.result {
+                Ok(RpcResponse::Ok { message }) => {
+                    self.cancel_edit();
+                    self.refresh_preserving_active_session(true);
+                    if message.contains("但本地同步刷新失败") {
+                        self.banner = Some((true, message));
+                    } else {
+                        self.set_copy_toast(message);
+                    }
+                }
+                Ok(RpcResponse::Error { message }) | Err(message) => {
+                    if message.contains("服务端已移至回收站") {
+                        self.confirm_delete_item = false;
+                        self.cancel_edit();
+                        self.selected_item_id = None;
+                        self.selected_detail = None;
+                        self.detail_password_revealed = false;
+                        self.revealed_history_indices.clear();
+                        self.refresh_preserving_active_session(true);
+                    }
+                    self.banner = Some((true, message));
+                }
+                _ => {
+                    self.banner = Some((true, "保存凭据时收到非预期的后台响应".into()));
+                }
+            },
+            AsyncRpcKind::DeleteItem => match ev.result {
+                Ok(RpcResponse::Ok { message }) => {
+                    self.confirm_delete_item = false;
+                    self.cancel_edit();
+                    self.selected_item_id = None;
+                    self.selected_detail = None;
+                    self.refresh_preserving_active_session(true);
+                    if message.contains("但本地同步刷新失败") {
+                        self.banner = Some((true, message));
+                    } else {
+                        self.set_copy_toast(message);
+                    }
+                }
+                Ok(RpcResponse::Error { message }) | Err(message) => {
+                    if message.contains("服务端已移至回收站") {
+                        self.confirm_delete_item = false;
+                        self.cancel_edit();
+                        self.selected_item_id = None;
+                        self.selected_detail = None;
+                        self.detail_password_revealed = false;
+                        self.revealed_history_indices.clear();
+                        self.refresh_preserving_active_session(true);
+                    }
+                    self.banner = Some((true, message));
+                }
+                _ => {
+                    self.banner = Some((true, "删除凭据时收到非预期的后台响应".into()));
+                }
+            },
             AsyncRpcKind::CheckUpdate => match ev.result {
                 Ok(RpcResponse::Update(u)) => {
                     self.banner = Some((
@@ -1454,6 +1905,15 @@ impl UiState {
                     self.refresh_preserving_active_session(false);
                 }
                 Ok(RpcResponse::Error { message }) | Err(message) => {
+                    if message.contains("服务端已移至回收站") {
+                        self.confirm_delete_item = false;
+                        self.cancel_edit();
+                        self.selected_item_id = None;
+                        self.selected_detail = None;
+                        self.detail_password_revealed = false;
+                        self.revealed_history_indices.clear();
+                        self.refresh_preserving_active_session(true);
+                    }
                     self.banner = Some((true, message));
                 }
                 _ => {}
@@ -1693,6 +2153,10 @@ impl UiState {
         self.selected_detail = None;
         self.detail_password_revealed = false;
         self.copy_toast = None;
+        self.cancel_edit();
+        self.confirm_delete_item = false;
+        self.password_history_open = false;
+        self.sort_dropdown_open = false;
         self.cancel_vault_splitter_drag();
         self.clear_sensitive_inputs();
         self.spawn_async_rpc(
@@ -1795,7 +2259,13 @@ pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
         dirty = true;
     }
 
-    // Auto-dismiss copy toast after TTL.
+    // Always zeroize any stale delayed input sink.
+    if !s.stale_edit_sink.text.is_empty() {
+        s.stale_edit_sink.text.zeroize();
+        s.stale_edit_sink.clear();
+    }
+
+    // Auto-dismiss copy/save toast after TTL.
     if let Some((_, shown_at)) = &s.copy_toast
         && shown_at.elapsed() >= COPY_TOAST_TTL
     {
@@ -1904,6 +2374,18 @@ pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> 
                     tx.cancel_pointer();
                     return true;
                 }
+                if s.sort_dropdown_open {
+                    s.sort_dropdown_open = false;
+                    return true;
+                }
+                if s.confirm_delete_item {
+                    s.confirm_delete_item = false;
+                    return true;
+                }
+                if s.edit_draft.is_some() {
+                    s.cancel_edit();
+                    return true;
+                }
                 if !s.search_input.text.is_empty() {
                     s.clear_search();
                     return true;
@@ -1975,6 +2457,7 @@ mod tests {
             password: None,
             totp_secret: None,
             uris: vec![],
+            password_history: vec![],
             cardholder_name: None,
             card_brand: None,
             card_number: None,
@@ -2001,6 +2484,7 @@ mod tests {
             password: Some("super-secret-pw".into()),
             totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
             uris: vec!["https://github.com".into()],
+            password_history: vec![],
             cardholder_name: None,
             card_brand: None,
             card_number: None,
@@ -2027,8 +2511,15 @@ mod tests {
             folders: vec![],
             items: summaries,
             filter: VaultFilter::All,
+            vault_sort: VaultSort::Recent,
+            sort_dropdown_open: false,
             selected_item_id: Some("ssh-1".into()),
             selected_detail: Some(item_ssh),
+            edit_draft: None,
+            stale_edit_sink: single_line_edit("", false),
+            confirm_delete_item: false,
+            password_history_open: false,
+            revealed_history_indices: HashSet::new(),
             search_input: single_line_edit("", false),
             last_search_query: String::new(),
             detail_password_revealed: false,
@@ -2418,6 +2909,7 @@ mod tests {
             password: None,
             totp_secret: None,
             uris: vec![],
+            password_history: vec![],
             cardholder_name: Some("Alice".into()),
             card_brand: Some("Visa".into()),
             card_number: Some("4242424242424242".into()),
@@ -2485,6 +2977,7 @@ mod tests {
             password: Some("pw".into()),
             totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
             uris: vec![],
+            password_history: vec![],
             cardholder_name: None,
             card_brand: None,
             card_number: None,
@@ -2502,7 +2995,7 @@ mod tests {
         st.selected_item_id = Some("login-1".into());
         st.selected_detail = Some(login_item);
         st.last_totp_tick = 0;
-        st.copy_toast = Some(("已复制".into(), Instant::now() - Duration::from_secs(5)));
+        st.copy_toast = Some(("已复制".into(), Instant::now() - Duration::from_secs(35)));
 
         let mut tx = Tx::default();
         assert!(poll_session_watchdog(&mut st, 0.0, &mut tx));
@@ -5262,5 +5755,157 @@ mod tests {
         assert!((rt.presented("vault-mid-col").unwrap().0[2] - 238.0).abs() <= 0.5);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_editing_mode_sort_menu_and_password_history_flow() {
+        let mut st = sample_state(Screen::Vault);
+        let login_item = VaultItem {
+            id: "login-1".into(),
+            kind: VaultItemKind::Login,
+            name: "GitHub Enterprise".into(),
+            folder_id: Some("f-1".into()),
+            favorite: true,
+            revision_date: Some("2026-12-18T14:32:00Z".into()),
+            notes: Some("YubiKey 5C".into()),
+            username: Some("chen.lin@studio.dev".into()),
+            password: Some("K9#mP2$vL8!qR4xW@n".into()),
+            totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
+            uris: vec!["https://github.com/login".into()],
+            password_history: vec![vkey_core::PasswordHistoryEntry {
+                password: "OldPassword#123".into(),
+                last_used_date: Some("2026-11-01T10:00:00Z".into()),
+            }],
+            cardholder_name: None,
+            card_brand: None,
+            card_number: None,
+            card_exp_month: None,
+            card_exp_year: None,
+            card_code: None,
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: None,
+            ssh_fingerprint: None,
+            ssh_public_key: None,
+        };
+        st.folders = vec![VaultFolder {
+            id: "f-1".into(),
+            name: "开发与运维".into(),
+        }];
+        st.selected_item_id = Some("login-1".into());
+        st.selected_detail = Some(login_item.clone());
+
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(st, view, (1280.0, 760.0), env);
+        rt.frame(0.0);
+
+        // View mode controls present
+        assert!(rt.find("inspector-edit-btn").is_some());
+        assert!(rt.find("inspector-delete-btn").is_some());
+        assert!(rt.find("vault-sort-btn").is_some());
+        assert!(rt.find("open-uri-login-1-0").is_some());
+        assert!(rt.find("toggle-pw-history-btn").is_some());
+
+        // Toggle sort menu and switch sort order
+        rt.click("vault-sort-btn");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.sort_dropdown_open);
+        rt.click("vault-sort-opt-NameAsc");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.vault_sort, VaultSort::NameAsc);
+        assert!(!rt.state.sort_dropdown_open);
+
+        // Expand password history
+        rt.click("toggle-pw-history-btn");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.password_history_open);
+        assert!(rt.find("inspector-pw-history-card").is_some());
+
+        // Open delete confirmation banner and cancel
+        rt.click("inspector-delete-btn");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.confirm_delete_item);
+        assert!(rt.find("confirm-delete-banner").is_some());
+        rt.click("confirm-delete-cancel");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.confirm_delete_item);
+
+        // Enter edit mode and verify VaultMainEditing controls + metadata footer preserved
+        let mut st_edit = rt.state;
+        st_edit.active_session_id = Some(42);
+        st_edit.edit_draft = Some(VaultEditDraft::from_item(42, &login_item));
+        let mut rt = Runtime::new(st_edit, view, (1280.0, 760.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("edit-title-input").is_some());
+        assert!(rt.find("edit-folder-btn").is_some());
+        assert!(rt.find("edit-username-input").is_some());
+        assert!(rt.find("edit-password-input").is_some());
+        assert!(rt.find("edit-pw-regen-btn").is_some());
+        assert!(rt.find("edit-totp-input").is_some());
+        assert!(rt.find("edit-uri-input").is_some());
+        assert!(rt.find("edit-notes-input").is_some());
+        assert!(rt.find("edit-save-btn").is_some());
+        assert!(rt.find("edit-cancel-btn").is_some());
+        assert!(rt.find("inspector-meta-footer").is_some());
+
+        // Narrow 900x580 viewport: edit Save & Cancel buttons remain fully inside bounds
+        rt.set_viewport((900.0, 580.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(2.0 / 60.0);
+        let save_rect = rt.presented("edit-save-btn").unwrap().0;
+        let cancel_rect = rt.presented("edit-cancel-btn").unwrap().0;
+        assert!(save_rect[2] > 40.0 && save_rect[0] + save_rect[2] <= 900.0);
+        assert!(cancel_rect[2] > 40.0 && cancel_rect[0] + cancel_rect[2] <= 900.0);
+
+        // Save rejects revision conflict and keeps draft
+        rt.state.selected_detail.as_mut().unwrap().revision_date =
+            Some("2026-12-31T23:59:59Z".into());
+        rt.state.save_edit();
+        assert!(rt.state.edit_draft.is_some());
+        assert!(
+            rt.state
+                .banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg.contains("版本冲突"))
+        );
+
+        // Regenerate password updates draft password
+        let old_pw = rt.state.edit_draft.as_ref().unwrap().password.text.clone();
+        rt.click("edit-pw-regen-btn");
+        rt.frame(1.0 / 60.0);
+        let new_pw = rt.state.edit_draft.as_ref().unwrap().password.text.clone();
+        assert_ne!(old_pw, new_pw);
+        assert_eq!(new_pw.chars().count(), 18);
+
+        // Cancel edit exits cleanly
+        rt.click("edit-cancel-btn");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.edit_draft.is_none());
+        assert!(rt.find("inspector-edit-btn").is_some());
+
+        // Stale delayed edit sink never panics when draft is None
+        let sink = rt.state.edit_draft_field_mut(|d| &mut d.password);
+        assert!(sink.text.is_empty());
+
+        // Post-write local sync failure surfaces as persistent error banner
+        let rpc_gen = rt.state.rpc_generation;
+        rt.state.handle_async_rpc_event(AsyncRpcEvent {
+            generation: rpc_gen,
+            kind: AsyncRpcKind::UpdateItem,
+            result: Ok(RpcResponse::Ok {
+                message: "服务端已保存「GitHub」，但本地同步刷新失败（timeout），请点击「立即同步」".into(),
+            }),
+        });
+        assert!(
+            rt.state
+                .banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg.contains("但本地同步刷新失败"))
+        );
     }
 }

@@ -3812,6 +3812,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "pbkdf2",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
@@ -3848,6 +3849,7 @@ name = "vkey-core"
 version = "0.2.4"
 dependencies = [
  "hmac",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "sha1",
