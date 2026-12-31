@@ -3,7 +3,8 @@
 use tracing::{error, info, warn};
 use vkey_win::startup::{
     UI_WINDOW_TITLE, UiInstanceOutcome, acquire_or_focus_ui_instance,
-    acquire_ui_instance_after_update, cleanup_old_executable, try_acquire_single_instance,
+    acquire_ui_instance_after_update, cleanup_old_executable_with_state_path,
+    try_acquire_single_instance,
 };
 
 fn main() {
@@ -120,7 +121,7 @@ fn main() {
     if !is_after_update
         && let Ok(exe) = std::env::current_exe()
     {
-        cleanup_old_executable(&exe);
+        cleanup_old_executable_with_state_path(&exe, Some(&vkey_core::VkeyConfig::update_state_path()));
     }
 
     if let Err(err) = vkey_daemon::run(is_minimized, is_after_update, reopen_ui) {

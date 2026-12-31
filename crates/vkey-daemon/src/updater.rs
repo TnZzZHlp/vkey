@@ -10,7 +10,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use vkey_core::VkeyConfig;
 use vkey_ipc::UpdateInfo;
-use vkey_win::startup::{old_executable_path, set_launch_at_login};
+use vkey_win::startup::{
+    UpdateCliMode, UpdateTxnJournal, UpdateTxnPhase, old_executable_path, parse_update_txn_journal,
+    set_launch_at_login, update_txn_journal_path, write_update_txn_journal,
+};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -87,10 +90,19 @@ pub struct UpdateSequenceState {
 
 impl UpdateSequenceState {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::load_strict(path).unwrap_or_default()
+    }
+
+    /// Strictly loads the persisted sequence state, returning default ONLY on `NotFound`
+    /// and propagating any I/O or JSON parse error so update transactions never silently
+    /// downgrade `prev_seq` to `0`.
+    pub fn load_strict(path: &Path) -> Result<Self, UpdaterError> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(UpdaterError::Io(err)),
+        };
+        serde_json::from_str(&raw).map_err(UpdaterError::Json)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), UpdaterError> {
@@ -131,7 +143,80 @@ pub struct StagedUpdate {
     pub version: String,
     pub sequence: u64,
     pub staged_binary: PathBuf,
+    pub staged_cli_binary: Option<PathBuf>,
     pub staging_dir: PathBuf,
+}
+
+/// Records how the companion `vkey-cli` binary participated in an update transaction so rollback
+/// never leaves newly installed CLI binaries behind and never touches unrelated historical backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliReplacement {
+    Unchanged,
+    NewlyInstalled,
+    Replaced,
+}
+
+impl CliReplacement {
+    fn to_journal_mode(self) -> UpdateCliMode {
+        match self {
+            Self::Unchanged => UpdateCliMode::Unchanged,
+            Self::NewlyInstalled => UpdateCliMode::NewlyInstalled,
+            Self::Replaced => UpdateCliMode::Replaced,
+        }
+    }
+}
+
+/// Transaction receipt returned by `replace_current_executable` and passed to
+/// `rollback_executable_replacement` on any post-commit failure (such as daemon spawn failure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplacementTransaction {
+    pub cli_replacement: CliReplacement,
+    pub prev_sequence: u64,
+    pub new_sequence: u64,
+}
+
+/// Resolves the companion CLI executable path (`vkey-cli.exe` / `vkey-cli`) next to `current_exe`.
+pub fn sibling_cli_executable_path(current_exe: &Path) -> PathBuf {
+    let is_exe = current_exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    let cli_name = if is_exe { "vkey-cli.exe" } else { "vkey-cli" };
+    current_exe.with_file_name(cli_name)
+}
+
+fn is_retryable_fs_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    for attempt in 1..=5 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if attempt < 5 && is_retryable_fs_error(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for attempt in 1..=5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 5 && is_retryable_fs_error(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 pub fn parse_public_key_hex(hex_str: &str) -> Result<[u8; 32], UpdaterError> {
@@ -204,7 +289,7 @@ pub fn verify_and_unpack_tar_zst(
     expected_size: u64,
     expected_sha256: &str,
     staging_root: &Path,
-) -> Result<(PathBuf, PathBuf), UpdaterError> {
+) -> Result<(PathBuf, Option<PathBuf>, PathBuf), UpdaterError> {
     if archive_bytes.len() as u64 != expected_size || expected_size > MAX_UPDATE_ARCHIVE_BYTES {
         return Err(UpdaterError::SizeMismatch {
             expected: expected_size,
@@ -228,13 +313,25 @@ pub fn verify_and_unpack_tar_zst(
         return Err(UpdaterError::UnpackFailed(err));
     }
 
+    let staged_cli = {
+        let win_cli = staging_dir.join("vkey-cli.exe");
+        let unix_cli = staging_dir.join("vkey-cli");
+        if win_cli.is_file() {
+            Some(win_cli)
+        } else if unix_cli.is_file() {
+            Some(unix_cli)
+        } else {
+            None
+        }
+    };
+
     let candidate = staging_dir.join("vkey.exe");
     if candidate.is_file() {
-        return Ok((candidate, staging_dir));
+        return Ok((candidate, staged_cli, staging_dir));
     }
     let unix_candidate = staging_dir.join("vkey");
     if unix_candidate.is_file() {
-        return Ok((unix_candidate, staging_dir));
+        return Ok((unix_candidate, staged_cli, staging_dir));
     }
 
     let _ = std::fs::remove_dir_all(&staging_dir);
@@ -338,76 +435,330 @@ pub async fn download_and_stage_update(
     let bytes = resp.bytes().await?;
 
     let staging_root = VkeyConfig::data_dir().join("staging");
-    let (staged_binary, staging_dir) =
+    let (staged_binary, staged_cli_binary, staging_dir) =
         verify_and_unpack_tar_zst(&bytes, target.size, &target.sha256, &staging_root)?;
 
-    info!(version = %manifest.version, path = %staged_binary.display(), "staged verified update binary");
+    info!(
+        version = %manifest.version,
+        path = %staged_binary.display(),
+        has_cli = staged_cli_binary.is_some(),
+        "staged verified update binary"
+    );
     Ok(StagedUpdate {
         version: manifest.version.clone(),
         sequence: manifest.sequence,
         staged_binary,
+        staged_cli_binary,
         staging_dir,
     })
 }
 
-/// Performs recoverable Windows-compatible in-place self-replacement:
-/// 1. Stage-copy verified binary onto the destination filesystem (`vkey.exe.new`) first
-/// 2. Rename running `vkey.exe` -> `vkey.exe.old`
-/// 3. Atomically rename `vkey.exe.new` -> `vkey.exe` (same volume, no partial copy failure)
-/// 4. Persist accepted sequence and refresh `HKCU\...\Run` if `launch_at_login` is enabled
+/// Performs recoverable Windows-compatible in-place self-replacement for `vkey.exe`
+/// (and companion `vkey-cli.exe` when present in the update archive):
+/// 1. Stage-copy verified binaries onto the destination filesystem (`*.new`) first
+/// 2. Pre-flight clean any historical `.old` backups BEFORE touching live binaries
+/// 3. Rename running `vkey.exe` -> `vkey.exe.old` and commit `vkey.exe.new` -> `vkey.exe`
+/// 4. Swap companion `vkey-cli.exe` (recording exact `CliReplacement` state)
+/// 5. Persist accepted sequence and refresh `HKCU\...\Run` if `launch_at_login` is enabled
 pub fn replace_current_executable(
     current_exe: &Path,
     staged_binary: &Path,
+    staged_cli_binary: Option<&Path>,
     new_sequence: u64,
     launch_at_login: bool,
-) -> Result<(), UpdaterError> {
+) -> Result<ReplacementTransaction, UpdaterError> {
+    replace_current_executable_with_state_path(
+        current_exe,
+        staged_binary,
+        staged_cli_binary,
+        new_sequence,
+        launch_at_login,
+        &VkeyConfig::update_state_path(),
+    )
+}
+
+pub fn replace_current_executable_with_state_path(
+    current_exe: &Path,
+    staged_binary: &Path,
+    staged_cli_binary: Option<&Path>,
+    new_sequence: u64,
+    launch_at_login: bool,
+    update_state_path: &Path,
+) -> Result<ReplacementTransaction, UpdaterError> {
+    // 0. Check for unresolved transaction journal and load strict `prev_sequence` BEFORE
+    //    touching ANY `.new`, `.old`, or live binary file so previous recovery artifacts
+    //    can never be damaged.
+    let journal_path = update_txn_journal_path(current_exe);
+    match std::fs::read_to_string(&journal_path) {
+        Ok(raw) => match parse_update_txn_journal(&raw) {
+            Some(j) if j.phase == UpdateTxnPhase::Committed => {}
+            _ => {
+                return Err(UpdaterError::Io(std::io::Error::other(
+                    "检测到未解决的更新事务日志，已拒绝新更新以保护恢复现场，请重启或重新安装 VKey",
+                )));
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(UpdaterError::Io(std::io::Error::new(
+                err.kind(),
+                format!("无法读取更新事务日志，已拒绝新更新: {err}"),
+            )));
+        }
+    }
+    let prev_sequence = UpdateSequenceState::load_strict(update_state_path)?.last_accepted_sequence;
+
     let old_path = old_executable_path(current_exe);
     let mut new_os = current_exe.as_os_str().to_os_string();
     new_os.push(".new");
     let new_on_dest = PathBuf::from(new_os);
 
-    // Prepare replacement on the destination filesystem BEFORE touching the live binary.
+    let cli_target = staged_cli_binary.map(|_| sibling_cli_executable_path(current_exe));
+    let cli_old_path = cli_target.as_deref().map(old_executable_path);
+    let cli_new_on_dest = cli_target.as_ref().map(|p| {
+        let mut os = p.as_os_str().to_os_string();
+        os.push(".new");
+        PathBuf::from(os)
+    });
+
+    // 1. Prepare replacements on the destination filesystem BEFORE touching any live binary.
     if new_on_dest.exists() {
-        let _ = std::fs::remove_file(&new_on_dest);
+        let _ = remove_file_retry(&new_on_dest);
     }
     if let Err(err) = std::fs::copy(staged_binary, &new_on_dest) {
-        let _ = std::fs::remove_file(&new_on_dest);
+        let _ = remove_file_retry(&new_on_dest);
         return Err(UpdaterError::Io(err));
     }
 
-    if old_path.exists()
-        && let Err(err) = std::fs::remove_file(&old_path)
+    if let (Some(staged_cli), Some(cli_new)) = (staged_cli_binary, cli_new_on_dest.as_ref()) {
+        if cli_new.exists() {
+            let _ = remove_file_retry(cli_new);
+        }
+        if let Err(err) = std::fs::copy(staged_cli, cli_new) {
+            let _ = remove_file_retry(&new_on_dest);
+            let _ = remove_file_retry(cli_new);
+            return Err(UpdaterError::Io(err));
+        }
+    }
+
+    // 2. Pre-flight clean historical `.old` backups BEFORE modifying either live binary.
+    //    If a previous crash left `vkey-cli` missing while `vkey-cli.old` exists, recover it first
+    //    instead of deleting the only copy (fail closed if recovery fails).
+    if let (Some(cli_exe), Some(cli_old)) = (cli_target.as_ref(), cli_old_path.as_ref())
+        && !cli_exe.is_file()
+        && cli_old.is_file()
+        && let Err(err) = rename_retry(cli_old, cli_exe)
     {
-        let _ = std::fs::remove_file(&new_on_dest);
+        let _ = remove_file_retry(&new_on_dest);
+        if let Some(cli_new) = &cli_new_on_dest {
+            let _ = remove_file_retry(cli_new);
+        }
         return Err(UpdaterError::Io(std::io::Error::new(
             err.kind(),
             format!(
-                "无法清理旧版本备份文件（可能仍被旧窗口占用），请关闭 VKey 后重试: {err}"
+                "检测到上次中断遗留的 CLI 备份 {}，恢复失败，已拒绝覆盖更新: {err}",
+                cli_old.display()
             ),
         )));
     }
 
-    if let Err(err) = std::fs::rename(current_exe, &old_path) {
-        let _ = std::fs::remove_file(&new_on_dest);
-        return Err(UpdaterError::Io(err));
+    if old_path.exists()
+        && let Err(err) = remove_file_retry(&old_path)
+    {
+        let _ = remove_file_retry(&new_on_dest);
+        if let Some(cli_new) = &cli_new_on_dest {
+            let _ = remove_file_retry(cli_new);
+        }
+        return Err(UpdaterError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "无法清理旧版本备份文件 {}（可能仍被旧窗口占用），请关闭 VKey 后重试: {err}",
+                old_path.display()
+            ),
+        )));
     }
-    if let Err(err) = std::fs::rename(&new_on_dest, current_exe) {
-        warn!(%err, "failed to commit new binary; rolling back");
-        let _ = std::fs::remove_file(&new_on_dest);
-        if let Err(rb_err) = std::fs::rename(&old_path, current_exe) {
-            return Err(UpdaterError::RollbackFailed(format!(
-                "commit error: {err}; rollback error: {rb_err}"
-            )));
+
+    if let Some(cli_old) = &cli_old_path
+        && cli_old.exists()
+        && let Err(err) = remove_file_retry(cli_old)
+    {
+        let _ = remove_file_retry(&new_on_dest);
+        if let Some(cli_new) = &cli_new_on_dest {
+            let _ = remove_file_retry(cli_new);
+        }
+        return Err(UpdaterError::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "无法清理旧版本 CLI 备份文件 {}（可能仍被终端占用），请关闭正在运行的 vkey-cli 后重试: {err}",
+                cli_old.display()
+            ),
+        )));
+    }
+
+    let planned_cli_mode = match &cli_target {
+        None => CliReplacement::Unchanged,
+        Some(cli_exe) if cli_exe.exists() => CliReplacement::Replaced,
+        Some(_) => CliReplacement::NewlyInstalled,
+    };
+
+    // Persist `preparing` journal BEFORE mutating any live binary so a crash before main commit
+    // discards `.new` files and never prematurely commits a new CLI.
+    if let Err(err) = write_update_txn_journal(
+        current_exe,
+        UpdateTxnJournal {
+            phase: UpdateTxnPhase::Preparing,
+            cli_mode: planned_cli_mode.to_journal_mode(),
+            prev_seq: prev_sequence,
+            new_seq: new_sequence,
+        },
+    ) {
+        let _ = remove_file_retry(&new_on_dest);
+        if let Some(cli_new) = &cli_new_on_dest {
+            let _ = remove_file_retry(cli_new);
         }
         return Err(UpdaterError::Io(err));
     }
 
+    // 3. Commit main executable.
+    if let Err(err) = rename_retry(current_exe, &old_path) {
+        let _ = remove_file_retry(&new_on_dest);
+        if let Some(cli_new) = &cli_new_on_dest {
+            let _ = remove_file_retry(cli_new);
+        }
+        let _ = remove_file_retry(&journal_path);
+        return Err(UpdaterError::Io(err));
+    }
+    if let Err(err) = rename_retry(&new_on_dest, current_exe) {
+        warn!(%err, "failed to commit new binary; rolling back");
+        let _ = remove_file_retry(&new_on_dest);
+        if let Some(cli_new) = &cli_new_on_dest {
+            let _ = remove_file_retry(cli_new);
+        }
+        if let Err(rb_err) = rename_retry(&old_path, current_exe) {
+            return Err(UpdaterError::RollbackFailed(format!(
+                "commit error: {err}; rollback error: {rb_err}"
+            )));
+        }
+        let _ = remove_file_retry(&journal_path);
+        return Err(UpdaterError::Io(err));
+    }
+
+    // Advance journal to `main_committed` (check result; roll back BEFORE removing `cli_new`).
+    if let Err(err) = write_update_txn_journal(
+        current_exe,
+        UpdateTxnJournal {
+            phase: UpdateTxnPhase::MainCommitted,
+            cli_mode: planned_cli_mode.to_journal_mode(),
+            prev_seq: prev_sequence,
+            new_seq: new_sequence,
+        },
+    ) {
+        let main_only_txn = ReplacementTransaction {
+            cli_replacement: CliReplacement::Unchanged,
+            prev_sequence,
+            new_sequence,
+        };
+        if let Err(rb_err) =
+            rollback_executable_replacement_with_state_path(current_exe, &main_only_txn, update_state_path)
+        {
+            return Err(UpdaterError::RollbackFailed(format!(
+                "journal main_committed error: {err}; rollback error: {rb_err}"
+            )));
+        }
+        if let Some(cli_new) = &cli_new_on_dest {
+            let _ = remove_file_retry(cli_new);
+        }
+        return Err(UpdaterError::Io(err));
+    }
+
+    // 4. Commit companion CLI executable with exact transaction tracking.
+    let mut cli_replacement = CliReplacement::Unchanged;
+    if let (Some(cli_exe), Some(cli_new), Some(cli_old)) = (
+        cli_target.as_ref(),
+        cli_new_on_dest.as_ref(),
+        cli_old_path.as_ref(),
+    ) {
+        let had_previous = cli_exe.exists();
+        if had_previous
+            && let Err(err) = rename_retry(cli_exe, cli_old)
+        {
+            let main_only_txn = ReplacementTransaction {
+                cli_replacement: CliReplacement::Unchanged,
+                prev_sequence,
+                new_sequence,
+            };
+            if let Err(rb_err) = rollback_executable_replacement_with_state_path(
+                current_exe,
+                &main_only_txn,
+                update_state_path,
+            ) {
+                return Err(UpdaterError::RollbackFailed(format!(
+                    "cli backup rename error ({}): {err}; rollback error: {rb_err}",
+                    cli_exe.display()
+                )));
+            }
+            let _ = remove_file_retry(cli_new);
+            return Err(UpdaterError::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "无法替换 {}（可能正被终端进程占用），已自动回滚: {err}",
+                    cli_exe.display()
+                ),
+            )));
+        }
+
+        if let Err(err) = rename_retry(cli_new, cli_exe) {
+            let partial_txn = ReplacementTransaction {
+                cli_replacement: if had_previous {
+                    CliReplacement::Replaced
+                } else {
+                    CliReplacement::Unchanged
+                },
+                prev_sequence,
+                new_sequence,
+            };
+            if let Err(rb_err) = rollback_executable_replacement_with_state_path(
+                current_exe,
+                &partial_txn,
+                update_state_path,
+            ) {
+                return Err(UpdaterError::RollbackFailed(format!(
+                    "cli commit error ({}): {err}; rollback error: {rb_err}",
+                    cli_exe.display()
+                )));
+            }
+            let _ = remove_file_retry(cli_new);
+            return Err(UpdaterError::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "无法写入新版本 {}（可能正被占用），已自动回滚: {err}",
+                    cli_exe.display()
+                ),
+            )));
+        }
+
+        cli_replacement = if had_previous {
+            CliReplacement::Replaced
+        } else {
+            CliReplacement::NewlyInstalled
+        };
+    }
+
+    let txn = ReplacementTransaction {
+        cli_replacement,
+        prev_sequence,
+        new_sequence,
+    };
+
+    // 5. Persist monotonic sequence state (rollback full transaction on failure).
     let seq_state = UpdateSequenceState {
         last_accepted_sequence: new_sequence,
     };
-    if let Err(err) = seq_state.save(&VkeyConfig::update_state_path()) {
-        warn!(%err, "failed to persist accepted update sequence; rolling back binary");
-        if let Err(rb_err) = rollback_executable_replacement(current_exe) {
+    if let Err(err) = seq_state.save(update_state_path) {
+        warn!(%err, "failed to persist accepted update sequence; rolling back transaction");
+        if let Err(rb_err) =
+            rollback_executable_replacement_with_state_path(current_exe, &txn, update_state_path)
+        {
             return Err(UpdaterError::RollbackFailed(format!(
                 "sequence save error: {err}; rollback error: {rb_err}"
             )));
@@ -415,18 +766,77 @@ pub fn replace_current_executable(
         return Err(err);
     }
 
-    let _ = std::fs::remove_file(staged_binary);
+    // Mark transaction committed in journal (check result; roll back if persistence fails).
+    if let Err(err) = write_update_txn_journal(
+        current_exe,
+        UpdateTxnJournal {
+            phase: UpdateTxnPhase::Committed,
+            cli_mode: txn.cli_replacement.to_journal_mode(),
+            prev_seq: prev_sequence,
+            new_seq: new_sequence,
+        },
+    ) {
+        warn!(%err, "failed to persist committed journal; rolling back transaction");
+        if let Err(rb_err) =
+            rollback_executable_replacement_with_state_path(current_exe, &txn, update_state_path)
+        {
+            return Err(UpdaterError::RollbackFailed(format!(
+                "journal committed error: {err}; rollback error: {rb_err}"
+            )));
+        }
+        return Err(UpdaterError::Io(err));
+    }
+
+    let _ = remove_file_retry(staged_binary);
+    if let Some(staged_cli) = staged_cli_binary {
+        let _ = remove_file_retry(staged_cli);
+    }
 
     if launch_at_login
         && let Err(err) = set_launch_at_login(true, current_exe)
     {
         warn!(%err, "failed to refresh HKCU Run key after update");
     }
-    Ok(())
+    Ok(txn)
 }
 
-/// Rolls back an in-place executable replacement by restoring `vkey.exe.old` -> `vkey.exe`.
-pub fn rollback_executable_replacement(current_exe: &Path) -> Result<(), UpdaterError> {
+/// Rolls back an in-place executable replacement strictly according to `txn`:
+/// - Restores `vkey.exe.old` -> `vkey.exe`
+/// - `CliReplacement::Unchanged`: never touches any `vkey-cli` files
+/// - `CliReplacement::NewlyInstalled`: removes the newly installed `vkey-cli`
+/// - `CliReplacement::Replaced`: restores `vkey-cli.exe.old` -> `vkey-cli.exe`
+///
+/// Any failure in either main or CLI rollback returns `UpdaterError::RollbackFailed`.
+pub fn rollback_executable_replacement(
+    current_exe: &Path,
+    txn: &ReplacementTransaction,
+) -> Result<(), UpdaterError> {
+    rollback_executable_replacement_with_state_path(
+        current_exe,
+        txn,
+        &VkeyConfig::update_state_path(),
+    )
+}
+
+pub fn rollback_executable_replacement_with_state_path(
+    current_exe: &Path,
+    txn: &ReplacementTransaction,
+    update_state_path: &Path,
+) -> Result<(), UpdaterError> {
+    write_update_txn_journal(
+        current_exe,
+        UpdateTxnJournal {
+            phase: UpdateTxnPhase::RollingBack,
+            cli_mode: txn.cli_replacement.to_journal_mode(),
+            prev_seq: txn.prev_sequence,
+            new_seq: txn.new_sequence,
+        },
+    )
+    .map_err(|err| {
+        UpdaterError::RollbackFailed(format!(
+            "failed to persist rolling_back journal before rollback: {err}"
+        ))
+    })?;
     let old_path = old_executable_path(current_exe);
     if !old_path.exists() {
         return Err(UpdaterError::RollbackFailed(
@@ -437,18 +847,82 @@ pub fn rollback_executable_replacement(current_exe: &Path) -> Result<(), Updater
     failed_os.push(".failed");
     let failed_path = PathBuf::from(failed_os);
     if failed_path.exists() {
-        let _ = std::fs::remove_file(&failed_path);
+        let _ = remove_file_retry(&failed_path);
     }
     if current_exe.exists() {
-        std::fs::rename(current_exe, &failed_path)?;
+        rename_retry(current_exe, &failed_path).map_err(|e| {
+            UpdaterError::RollbackFailed(format!("failed to move new binary aside: {e}"))
+        })?;
     }
-    if let Err(err) = std::fs::rename(&old_path, current_exe) {
-        let _ = std::fs::rename(&failed_path, current_exe);
+    if let Err(err) = rename_retry(&old_path, current_exe) {
+        let _ = rename_retry(&failed_path, current_exe);
         return Err(UpdaterError::RollbackFailed(format!(
             "failed to restore previous binary: {err}"
         )));
     }
-    let _ = std::fs::remove_file(&failed_path);
+    let _ = remove_file_retry(&failed_path);
+
+    let cli_exe = sibling_cli_executable_path(current_exe);
+    match txn.cli_replacement {
+        CliReplacement::Unchanged => {}
+        CliReplacement::NewlyInstalled => {
+            if cli_exe.exists() {
+                remove_file_retry(&cli_exe).map_err(|err| {
+                    UpdaterError::RollbackFailed(format!(
+                        "failed to remove newly installed CLI binary {}: {err}",
+                        cli_exe.display()
+                    ))
+                })?;
+            }
+        }
+        CliReplacement::Replaced => {
+            let cli_old = old_executable_path(&cli_exe);
+            if !cli_old.exists() {
+                return Err(UpdaterError::RollbackFailed(format!(
+                    "previous CLI backup not found: {}",
+                    cli_old.display()
+                )));
+            }
+            let mut cli_failed_os = cli_exe.as_os_str().to_os_string();
+            cli_failed_os.push(".failed");
+            let cli_failed = PathBuf::from(cli_failed_os);
+            if cli_failed.exists() {
+                let _ = remove_file_retry(&cli_failed);
+            }
+            let moved_new = if cli_exe.exists() {
+                rename_retry(&cli_exe, &cli_failed).map_err(|err| {
+                    UpdaterError::RollbackFailed(format!(
+                        "failed to move new CLI binary aside ({}): {err}",
+                        cli_exe.display()
+                    ))
+                })?;
+                true
+            } else {
+                false
+            };
+            if let Err(err) = rename_retry(&cli_old, &cli_exe) {
+                if moved_new {
+                    let _ = rename_retry(&cli_failed, &cli_exe);
+                }
+                return Err(UpdaterError::RollbackFailed(format!(
+                    "failed to restore previous CLI binary ({}): {err}",
+                    cli_exe.display()
+                )));
+            }
+            let _ = remove_file_retry(&cli_failed);
+        }
+    }
+
+    let prev_state = UpdateSequenceState {
+        last_accepted_sequence: txn.prev_sequence,
+    };
+    prev_state.save(update_state_path).map_err(|err| {
+        UpdaterError::RollbackFailed(format!(
+            "failed to restore previous update sequence during rollback: {err}"
+        ))
+    })?;
+
+    let _ = remove_file_retry(&update_txn_journal_path(current_exe));
     Ok(())
 }
 
@@ -640,20 +1114,81 @@ mod tests {
     }
 
     #[test]
-    fn self_replacement_stages_and_commits_cleanly() {
+    fn self_replacement_stages_commits_and_rolls_back_all_cli_modes() {
         let dir = std::env::temp_dir().join(format!("vkey-replace-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("update_state.json");
 
+        // Case 1: Both vkey.exe and vkey-cli.exe exist -> Replaced -> Rollback restores both
         let current = dir.join("vkey.exe");
         let staged = dir.join("staged_vkey.exe");
+        let current_cli = dir.join("vkey-cli.exe");
+        let staged_cli = dir.join("staged_vkey_cli.exe");
         std::fs::write(&current, b"old-v1").unwrap();
         std::fs::write(&staged, b"new-v2").unwrap();
+        std::fs::write(&current_cli, b"old-cli-v1").unwrap();
+        std::fs::write(&staged_cli, b"new-cli-v2").unwrap();
 
-        replace_current_executable(&current, &staged, 5, false).unwrap();
-
+        let txn = replace_current_executable_with_state_path(
+            &current,
+            &staged,
+            Some(&staged_cli),
+            5,
+            false,
+            &state_path,
+        )
+        .unwrap();
+        assert_eq!(txn.cli_replacement, CliReplacement::Replaced);
         assert_eq!(std::fs::read(&current).unwrap(), b"new-v2");
-        assert_eq!(std::fs::read(old_executable_path(&current)).unwrap(), b"old-v1");
+        assert_eq!(std::fs::read(&current_cli).unwrap(), b"new-cli-v2");
         assert!(!staged.exists());
+        assert!(!staged_cli.exists());
+
+        rollback_executable_replacement_with_state_path(&current, &txn, &state_path).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"old-v1");
+        assert_eq!(std::fs::read(&current_cli).unwrap(), b"old-cli-v1");
+        assert_eq!(UpdateSequenceState::load(&state_path).last_accepted_sequence, 0);
+
+        // Case 2: First-time CLI introduction -> NewlyInstalled -> Rollback removes new CLI
+        std::fs::remove_file(&current_cli).unwrap();
+        std::fs::write(&staged, b"new-v3").unwrap();
+        std::fs::write(&staged_cli, b"new-cli-v3").unwrap();
+        let txn = replace_current_executable_with_state_path(
+            &current,
+            &staged,
+            Some(&staged_cli),
+            6,
+            false,
+            &state_path,
+        )
+        .unwrap();
+        assert_eq!(txn.cli_replacement, CliReplacement::NewlyInstalled);
+        assert!(current_cli.exists());
+
+        rollback_executable_replacement_with_state_path(&current, &txn, &state_path).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"old-v1");
+        assert!(!current_cli.exists());
+
+        // Case 3: Archive without CLI + stale historical vkey-cli.exe.old -> Unchanged -> Rollback
+        // must NOT restore the unrelated historical CLI backup
+        std::fs::write(&current_cli, b"existing-cli").unwrap();
+        let stale_cli_old = old_executable_path(&current_cli);
+        std::fs::write(&stale_cli_old, b"ancient-cli").unwrap();
+        std::fs::write(&staged, b"new-v4").unwrap();
+        let txn = replace_current_executable_with_state_path(
+            &current,
+            &staged,
+            None,
+            7,
+            false,
+            &state_path,
+        )
+        .unwrap();
+        assert_eq!(txn.cli_replacement, CliReplacement::Unchanged);
+
+        rollback_executable_replacement_with_state_path(&current, &txn, &state_path).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"old-v1");
+        assert_eq!(std::fs::read(&current_cli).unwrap(), b"existing-cli");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

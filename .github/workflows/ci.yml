@@ -60,8 +60,10 @@ jobs:
             $iscc = (Get-Command iscc -ErrorAction Stop).Source
           }
           $dummyExe = Join-Path $env:RUNNER_TEMP "vkey.exe"
+          $dummyCliExe = Join-Path $env:RUNNER_TEMP "vkey-cli.exe"
           Set-Content -Path $dummyExe -Value "dummy" -NoNewline
-          & $iscc "/DMyAppVersion=0.0.0" "/DSourceExe=$dummyExe" "/DOutputDir=$env:RUNNER_TEMP" packaging\vkey.iss
+          Set-Content -Path $dummyCliExe -Value "dummy" -NoNewline
+          & $iscc "/DMyAppVersion=0.0.0" "/DSourceExe=$dummyExe" "/DSourceCliExe=$dummyCliExe" "/DOutputDir=$env:RUNNER_TEMP" packaging\vkey.iss
           if ($LASTEXITCODE -ne 0) {
             throw "ISCC failed with exit code $LASTEXITCODE"
           }
@@ -87,9 +89,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: win-msvc-release
-      - name: Build Windows release binary (x86_64-pc-windows-msvc)
-        run: cargo xwin build --release --target x86_64-pc-windows-msvc --bin vkey
+      - name: Build Windows release binaries (x86_64-pc-windows-msvc)
+        run: cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p vkey -p vkey-cli --bin vkey --bin vkey-cli
       - uses: actions/upload-artifact@v4
         with:
           name: vkey-windows-x86_64
-          path: target/x86_64-pc-windows-msvc/release/vkey.exe
+          path: |
+            target/x86_64-pc-windows-msvc/release/vkey.exe
+            target/x86_64-pc-windows-msvc/release/vkey-cli.exe

@@ -9,6 +9,7 @@ members = [
     "crates/vkey-win",
     "crates/vkey-daemon",
     "crates/vkey-ui",
+    "crates/vkey-cli",
     "tools/vkey-sign-manifest",
 ]
 
@@ -38,6 +39,9 @@ rune-update = { git = "https://github.com/anomalyco/rune", rev = "6346b81f25e4ed
 ] }
 
 # Async & serialization
+clap = { version = "4", features = ["derive", "env"] }
+rpassword = "7"
+unicode-width = "0.2"
 rand = "0.8"
 semver = "1"
 tokio = { version = "1", features = [

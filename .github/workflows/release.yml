@@ -45,8 +45,8 @@ jobs:
         with:
           shared-key: win-msvc-release
 
-      - name: Build release vkey.exe (x86_64-pc-windows-msvc)
-        run: cargo xwin build --release --target x86_64-pc-windows-msvc --bin vkey
+      - name: Build release vkey.exe & vkey-cli.exe (x86_64-pc-windows-msvc)
+        run: cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p vkey -p vkey-cli --bin vkey --bin vkey-cli
 
       - name: Create .tar.zst and sign schema 1 update.json
         env:
@@ -59,9 +59,10 @@ jobs:
           seq="$(date -u +%s)"
           mkdir -p dist
           cp target/x86_64-pc-windows-msvc/release/vkey.exe dist/vkey.exe
+          cp target/x86_64-pc-windows-msvc/release/vkey-cli.exe dist/vkey-cli.exe
 
           # Create POSIX ustar tar wrapped in zstd (level 19, multi-threaded, <= 8 MiB window)
-          tar --format=ustar -cf dist/vkey.tar -C dist vkey.exe
+          tar --format=ustar -cf dist/vkey.tar -C dist vkey.exe vkey-cli.exe
           zstd -19 -T0 -f dist/vkey.tar -o "dist/vkey-${tag}-windows-x86_64.tar.zst"
           rm -f dist/vkey.tar
 
@@ -125,7 +126,7 @@ jobs:
           if (-not (Test-Path $iscc)) {
             $iscc = (Get-Command iscc -ErrorAction Stop).Source
           }
-          & $iscc "/DMyAppVersion=$version" "/DSourceExe=..\dist\vkey.exe" "/DOutputDir=..\dist" packaging\vkey.iss
+          & $iscc "/DMyAppVersion=$version" "/DSourceExe=..\dist\vkey.exe" "/DSourceCliExe=..\dist\vkey-cli.exe" "/DOutputDir=..\dist" packaging\vkey.iss
           if ($LASTEXITCODE -ne 0) {
             throw "ISCC failed with exit code $LASTEXITCODE"
           }
@@ -135,7 +136,7 @@ jobs:
           }
 
           $archive = "dist\vkey-$tag-windows-x86_64.tar.zst"
-          Get-FileHash dist\vkey.exe, $installer, $archive, dist\update.json -Algorithm SHA256 |
+          Get-FileHash dist\vkey.exe, dist\vkey-cli.exe, $installer, $archive, dist\update.json -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
             Set-Content -Encoding ascii dist\SHA256SUMS.txt
 
@@ -148,6 +149,7 @@ jobs:
           $version = $tag.TrimStart("v")
           $files = @(
             "dist/vkey.exe",
+            "dist/vkey-cli.exe",
             "dist/vkey-$version-windows-x86_64-setup.exe",
             "dist/vkey-$tag-windows-x86_64.tar.zst",
             "dist/update.json",

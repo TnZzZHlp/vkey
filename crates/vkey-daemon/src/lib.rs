@@ -574,6 +574,19 @@ async fn run_async(
     after_update: bool,
     reopen_ui: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Unconditionally recover any interrupted dual-binary update transaction on every startup
+    // BEFORE accepting IPC/update requests (without removing `vkey.exe.old`, which `--after-update`
+    // defers until after UI handoff). If recovery fails or `current_exe()` cannot be resolved,
+    // block further update replacements to protect recovery artifacts.
+    let update_state_path = VkeyConfig::update_state_path();
+    let update_recovery_ok = match std::env::current_exe() {
+        Ok(exe) => vkey_win::startup::recover_interrupted_update(&exe, Some(&update_state_path)),
+        Err(err) => {
+            warn!(%err, "failed to resolve current_exe at startup; blocking updates");
+            false
+        }
+    };
+
     let config_path = VkeyConfig::config_path();
     let wrapped_key_path = VkeyConfig::wrapped_key_path();
     let vault_cache_path = VkeyConfig::vault_cache_path();
@@ -617,7 +630,7 @@ async fn run_async(
         dpapi_persist_dirty: AtomicBool::new(false),
         sync_op_lock: tokio::sync::Mutex::new(()),
         update_op_lock: tokio::sync::Mutex::new(()),
-        update_committed: AtomicBool::new(false),
+        update_committed: AtomicBool::new(!update_recovery_ok),
         shutdown_signaled: AtomicBool::new(false),
         sync_status: Mutex::new(SyncStatusState {
             last_sync_at: initial_sync_at,
@@ -921,8 +934,12 @@ async fn run_async(
                 if s.update_committed.load(Ordering::SeqCst) {
                     return;
                 }
+                let state_path = VkeyConfig::update_state_path();
                 let _ = tokio::task::spawn_blocking(move || {
-                    vkey_win::startup::cleanup_old_executable(&exe);
+                    vkey_win::startup::cleanup_old_executable_with_state_path(
+                        &exe,
+                        Some(&state_path),
+                    );
                 })
                 .await;
             }
@@ -1078,25 +1095,29 @@ async fn handle_apply_update(shared: Arc<DaemonShared>) -> RpcOutcome {
     // Re-read `launch_at_login` immediately before replacement so settings changes made
     // while downloading are not overwritten by a stale snapshot.
     let launch_at_login = shared.config_snapshot().launch_at_login;
-    if let Err(e) = replace_current_executable(
+    let replacement_txn = match replace_current_executable(
         &current_exe,
         &staged.staged_binary,
+        staged.staged_cli_binary.as_deref(),
         staged.sequence,
         launch_at_login,
     ) {
-        let _ = std::fs::remove_dir_all(&staged.staging_dir);
-        if matches!(e, UpdaterError::RollbackFailed(_)) {
-            shared.update_committed.store(true, Ordering::SeqCst);
+        Ok(txn) => txn,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged.staging_dir);
+            if matches!(e, UpdaterError::RollbackFailed(_)) {
+                shared.update_committed.store(true, Ordering::SeqCst);
+                return RpcOutcome::reply(RpcResponse::Error {
+                    message: format!(
+                        "更新替换及自动回滚均失败（{e}），请从系统托盘完全退出 VKey 后重新启动或重新安装"
+                    ),
+                });
+            }
             return RpcOutcome::reply(RpcResponse::Error {
-                message: format!(
-                    "更新替换及自动回滚均失败（{e}），请从系统托盘完全退出 VKey 后重新启动或重新安装"
-                ),
+                message: e.to_string(),
             });
         }
-        return RpcOutcome::reply(RpcResponse::Error {
-            message: e.to_string(),
-        });
-    }
+    };
     let _ = std::fs::remove_dir_all(&staged.staging_dir);
     *shared.staged_update.lock().unwrap_or_else(|e| e.into_inner()) = Some(staged);
 
@@ -1113,7 +1134,7 @@ async fn handle_apply_update(shared: Arc<DaemonShared>) -> RpcOutcome {
         ])
         .spawn()
     {
-        if let Err(rb_err) = rollback_executable_replacement(&current_exe) {
+        if let Err(rb_err) = rollback_executable_replacement(&current_exe, &replacement_txn) {
             shared.update_committed.store(true, Ordering::SeqCst);
             return RpcOutcome::reply(RpcResponse::Error {
                 message: format!(

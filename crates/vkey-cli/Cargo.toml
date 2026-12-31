@@ -1,0 +1,28 @@
+[package]
+name = "vkey-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vkey-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+rpassword.workspace = true
+unicode-width.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vkey-core.workspace = true
+vkey-ipc.workspace = true
+vkey-win.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

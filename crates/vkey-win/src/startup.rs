@@ -720,16 +720,415 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> Result<(), WinErro
     }
 }
 
-/// Removes lingering `vkey.exe.old` left behind after an in-place Windows self-update.
-/// Retries briefly to tolerate handle-release lag from the exiting previous daemon process.
+/// Persisted dual-binary update transaction journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateTxnJournal {
+    pub phase: UpdateTxnPhase,
+    pub cli_mode: UpdateCliMode,
+    pub prev_seq: u64,
+    pub new_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTxnPhase {
+    Preparing,
+    MainCommitted,
+    RollingBack,
+    Committed,
+}
+
+impl UpdateTxnPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::MainCommitted => "main_committed",
+            Self::RollingBack => "rolling_back",
+            Self::Committed => "committed",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "preparing" => Some(Self::Preparing),
+            "main_committed" => Some(Self::MainCommitted),
+            "rolling_back" => Some(Self::RollingBack),
+            "committed" => Some(Self::Committed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateCliMode {
+    Unchanged,
+    NewlyInstalled,
+    Replaced,
+}
+
+impl UpdateCliMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::NewlyInstalled => "newly_installed",
+            Self::Replaced => "replaced",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "unchanged" => Some(Self::Unchanged),
+            "newly_installed" => Some(Self::NewlyInstalled),
+            "replaced" => Some(Self::Replaced),
+            _ => None,
+        }
+    }
+}
+
+/// Returns the persisted update transaction journal path next to `current_exe`.
+pub fn update_txn_journal_path(current_exe: &Path) -> std::path::PathBuf {
+    current_exe.with_file_name("vkey.update-txn")
+}
+
+/// Atomically writes and syncs the update transaction journal so abrupt crashes never leave
+/// a half-written journal file.
+pub fn write_update_txn_journal(
+    current_exe: &Path,
+    journal: UpdateTxnJournal,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let journal_path = update_txn_journal_path(current_exe);
+    let tmp_path = append_suffix(&journal_path, ".tmp");
+    let content = format!(
+        "phase={}\ncli_mode={}\nprev_seq={}\nnew_seq={}\n",
+        journal.phase.as_str(),
+        journal.cli_mode.as_str(),
+        journal.prev_seq,
+        journal.new_seq
+    );
+    let mut f = std::fs::File::create(&tmp_path)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    if let Err(err) = std::fs::rename(&tmp_path, &journal_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Strictly parses an update transaction journal, rejecting missing fields, duplicate keys,
+/// unknown keys, and invalid enum/integer values.
+pub fn parse_update_txn_journal(content: &str) -> Option<UpdateTxnJournal> {
+    let mut phase = None;
+    let mut cli_mode = None;
+    let mut prev_seq = None;
+    let mut new_seq = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = line.split_once('=')?;
+        match k {
+            "phase" => {
+                if phase.is_some() {
+                    return None;
+                }
+                phase = Some(UpdateTxnPhase::parse(v)?);
+            }
+            "cli_mode" => {
+                if cli_mode.is_some() {
+                    return None;
+                }
+                cli_mode = Some(UpdateCliMode::parse(v)?);
+            }
+            "prev_seq" => {
+                if prev_seq.is_some() {
+                    return None;
+                }
+                prev_seq = Some(v.parse::<u64>().ok()?);
+            }
+            "new_seq" => {
+                if new_seq.is_some() {
+                    return None;
+                }
+                new_seq = Some(v.parse::<u64>().ok()?);
+            }
+            _ => return None,
+        }
+    }
+
+    Some(UpdateTxnJournal {
+        phase: phase?,
+        cli_mode: cli_mode?,
+        prev_seq: prev_seq?,
+        new_seq: new_seq?,
+    })
+}
+
+fn write_update_sequence_json(state_path: &Path, seq: u64) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = state_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = state_path.with_extension("json.tmp");
+    let body = format!("{{\n  \"last_accepted_sequence\": {seq}\n}}\n");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    if let Err(err) = std::fs::rename(&tmp, state_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn restore_binary_from_backup(live_path: &Path, old_path: &Path) -> bool {
+    match old_path.try_exists() {
+        Ok(false) => return live_path.is_file(),
+        Err(_) => return false,
+        Ok(true) => {}
+    }
+    if live_path.exists() {
+        let failed = append_suffix(live_path, ".failed");
+        let _ = std::fs::remove_file(&failed);
+        if std::fs::rename(live_path, &failed).is_err() {
+            return false;
+        }
+        if std::fs::rename(old_path, live_path).is_err() {
+            let _ = std::fs::rename(&failed, live_path);
+            return false;
+        }
+        let _ = std::fs::remove_file(&failed);
+        true
+    } else {
+        std::fs::rename(old_path, live_path).is_ok()
+    }
+}
+
+fn complete_forward_cli_and_sequence(
+    current_exe: &Path,
+    cli_exe: &Path,
+    cli_old: &Path,
+    cli_new: &Path,
+    journal: UpdateTxnJournal,
+    update_state_path: Option<&Path>,
+) -> bool {
+    if journal.cli_mode != UpdateCliMode::Unchanged {
+        if cli_new.is_file() {
+            if cli_exe.is_file()
+                && !cli_old.exists()
+                && let Err(err) = std::fs::rename(cli_exe, cli_old)
+            {
+                warn!(%err, "failed to move old vkey-cli aside during crash recovery");
+                return false;
+            }
+            if let Err(err) = std::fs::rename(cli_new, cli_exe) {
+                warn!(%err, "failed to commit pending vkey-cli during crash recovery");
+                return false;
+            }
+        } else if !cli_exe.is_file() {
+            warn!("missing both vkey-cli and vkey-cli.new during forward recovery; preserving recovery files");
+            return false;
+        }
+    }
+    if let Some(state_path) = update_state_path
+        && let Err(err) = write_update_sequence_json(state_path, journal.new_seq)
+    {
+        warn!(%err, "failed to persist new sequence during crash recovery");
+        return false;
+    }
+    let committed = UpdateTxnJournal {
+        phase: UpdateTxnPhase::Committed,
+        ..journal
+    };
+    if let Err(err) = write_update_txn_journal(current_exe, committed) {
+        warn!(%err, "failed to advance update journal to committed during crash recovery");
+        return false;
+    }
+    true
+}
+
+/// Recovers any interrupted dual-binary update transaction unconditionally at daemon startup
+/// (before accepting IPC or update requests), WITHOUT deleting `vkey.exe.old` so `--after-update`
+/// UI handoff detection remains intact until `cleanup_old_executable` runs.
+///
+/// Returns `true` if the installation is in a consistent state safe for backup cleanup and future
+/// updates; returns `false` if recovery failed or the journal is unreadable/malformed (callers
+/// MUST preserve recovery artifacts and block new updates).
+pub fn recover_interrupted_update(current_exe: &Path, update_state_path: Option<&Path>) -> bool {
+    let is_exe = current_exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    let cli_exe = current_exe.with_file_name(if is_exe { "vkey-cli.exe" } else { "vkey-cli" });
+    let cli_old = old_executable_path(&cli_exe);
+    let cli_new = append_suffix(&cli_exe, ".new");
+    let main_old = old_executable_path(current_exe);
+    let main_new = append_suffix(current_exe, ".new");
+    let journal_path = update_txn_journal_path(current_exe);
+
+    let raw = match std::fs::read_to_string(&journal_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !cli_exe.is_file()
+                && cli_old.is_file()
+                && let Err(e) = std::fs::rename(&cli_old, &cli_exe)
+            {
+                warn!(
+                    old = %cli_old.display(),
+                    target = %cli_exe.display(),
+                    %e,
+                    "failed to recover missing vkey-cli from backup"
+                );
+                return false;
+            }
+            return true;
+        }
+        Err(err) => {
+            warn!(
+                path = %journal_path.display(),
+                %err,
+                "failed to read update transaction journal; preserving recovery files"
+            );
+            return false;
+        }
+    };
+
+    let Some(journal) = parse_update_txn_journal(&raw) else {
+        warn!(
+            path = %journal_path.display(),
+            "malformed update transaction journal; preserving recovery files"
+        );
+        return false;
+    };
+
+    match journal.phase {
+        UpdateTxnPhase::Preparing => {
+            // Distinguish pre-main-swap (`main_old` absent, `main_new` present) from crash right
+            // after `main_new -> current_exe` before `main_committed` was written (`main_old`
+            // present, `main_new` absent, `current_exe` present).
+            let main_old_present = main_old.is_file();
+            let main_new_present = main_new.is_file();
+            if !main_old_present {
+                // Main binary was never moved: discard only `.new` staging files and journal.
+                remove_old_backup_with_retry(&main_new);
+                remove_old_backup_with_retry(&cli_new);
+                std::fs::remove_file(&journal_path).is_ok()
+            } else if !main_new_present && current_exe.is_file() {
+                // Main binary already committed before crash: complete forward CLI + sequence.
+                complete_forward_cli_and_sequence(
+                    current_exe,
+                    &cli_exe,
+                    &cli_old,
+                    &cli_new,
+                    journal,
+                    update_state_path,
+                )
+            } else {
+                // Ambiguous partial state: preserve all artifacts and block new updates.
+                warn!("ambiguous preparing update state; preserving recovery files");
+                false
+            }
+        }
+        UpdateTxnPhase::MainCommitted => complete_forward_cli_and_sequence(
+            current_exe,
+            &cli_exe,
+            &cli_old,
+            &cli_new,
+            journal,
+            update_state_path,
+        ),
+        UpdateTxnPhase::RollingBack => {
+            // Idempotently restore BOTH main binary AND companion CLI AND previous sequence.
+            if !restore_binary_from_backup(current_exe, &main_old) {
+                warn!("failed to restore main binary during rollback recovery");
+                return false;
+            }
+            match journal.cli_mode {
+                UpdateCliMode::Unchanged => {}
+                UpdateCliMode::NewlyInstalled => {
+                    if cli_exe.exists() && std::fs::remove_file(&cli_exe).is_err() {
+                        warn!("failed to remove newly installed vkey-cli during rollback recovery");
+                        return false;
+                    }
+                }
+                UpdateCliMode::Replaced => {
+                    if !restore_binary_from_backup(&cli_exe, &cli_old) {
+                        warn!("failed to restore vkey-cli during rollback recovery");
+                        return false;
+                    }
+                }
+            }
+            if let Some(state_path) = update_state_path
+                && let Err(err) = write_update_sequence_json(state_path, journal.prev_seq)
+            {
+                warn!(%err, "failed to restore previous sequence during rollback recovery");
+                return false;
+            }
+            remove_old_backup_with_retry(&main_new);
+            remove_old_backup_with_retry(&cli_new);
+            std::fs::remove_file(&journal_path).is_ok()
+        }
+        UpdateTxnPhase::Committed => true,
+    }
+}
+
+/// Removes lingering `vkey.exe.old` (and companion `vkey-cli.exe.old`) and stale `.new` staging
+/// files left behind after an in-place Windows self-update.
+/// Always runs `recover_interrupted_update` first and refuses to delete backups if recovery did
+/// not reach a consistent state.
 pub fn cleanup_old_executable(current_exe: &Path) {
-    let old_path = old_executable_path(current_exe);
+    cleanup_old_executable_with_state_path(current_exe, None);
+}
+
+pub fn cleanup_old_executable_with_state_path(
+    current_exe: &Path,
+    update_state_path: Option<&Path>,
+) {
+    if !recover_interrupted_update(current_exe, update_state_path) {
+        return;
+    }
+
+    let is_exe = current_exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    let cli_exe = current_exe.with_file_name(if is_exe { "vkey-cli.exe" } else { "vkey-cli" });
+    let cli_old = old_executable_path(&cli_exe);
+    let cli_new = append_suffix(&cli_exe, ".new");
+    let main_old = old_executable_path(current_exe);
+    let main_new = append_suffix(current_exe, ".new");
+    let journal_path = update_txn_journal_path(current_exe);
+
+    if current_exe.is_file() {
+        remove_old_backup_with_retry(&main_old);
+        remove_old_backup_with_retry(&main_new);
+    }
+
+    if cli_exe.is_file() {
+        remove_old_backup_with_retry(&cli_old);
+        remove_old_backup_with_retry(&cli_new);
+    }
+
+    let _ = std::fs::remove_file(&journal_path);
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn remove_old_backup_with_retry(old_path: &Path) {
     if !old_path.exists() {
         return;
     }
 
     for attempt in 1..=10 {
-        match std::fs::remove_file(&old_path) {
+        match std::fs::remove_file(old_path) {
             Ok(()) => {
                 debug!(path = %old_path.display(), attempt, "removed previous update backup");
                 return;
@@ -756,17 +1155,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_executable_cleanup_removes_file() {
-        let dir = std::env::temp_dir().join("vkey-cleanup-test");
-        let _ = std::fs::create_dir_all(&dir);
+    fn old_executable_cleanup_removes_backups_and_recovers_interrupted_update() {
+        let unique = format!(
+            "vkey-cleanup-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("vkey.exe");
         let old = old_executable_path(&exe);
+        let cli = dir.join("vkey-cli.exe");
+        let cli_old = old_executable_path(&cli);
+        let cli_new = append_suffix(&cli, ".new");
+        let journal = update_txn_journal_path(&exe);
         assert_eq!(old.file_name().unwrap(), "vkey.exe.old");
+        assert_eq!(cli_old.file_name().unwrap(), "vkey-cli.exe.old");
 
+        let state_path = dir.join("update_state.json");
+
+        // 0. Strict journal parser rejects missing/duplicate/invalid fields
+        assert!(parse_update_txn_journal("phase=main_committed\n").is_none());
+        assert!(parse_update_txn_journal("phase=rolling_back\ncli_mode=invalid\nprev_seq=1\nnew_seq=2\n").is_none());
+        assert!(parse_update_txn_journal("phase=rolling_back\nphase=committed\ncli_mode=replaced\nprev_seq=1\nnew_seq=2\n").is_none());
+
+        // 1. Crash during `preparing` BEFORE main moved (`main_old` absent): discard `.new`, keep old CLI
+        std::fs::write(&exe, b"old-binary").unwrap();
+        std::fs::write(&cli, b"old-cli").unwrap();
+        std::fs::write(&cli_new, b"new-cli").unwrap();
+        write_update_txn_journal(
+            &exe,
+            UpdateTxnJournal {
+                phase: UpdateTxnPhase::Preparing,
+                cli_mode: UpdateCliMode::Replaced,
+                prev_seq: 1,
+                new_seq: 2,
+            },
+        )
+        .unwrap();
+        cleanup_old_executable_with_state_path(&exe, Some(&state_path));
+        assert_eq!(std::fs::read(&cli).unwrap(), b"old-cli");
+        assert!(!cli_new.exists());
+        assert!(!journal.exists());
+
+        // 2. Crash during `preparing` RIGHT AFTER main moved (`main_old` present, `main_new` absent):
+        //    must finish committing vkey-cli.exe.new AND new_seq!
+        std::fs::write(&exe, b"new-binary").unwrap();
         std::fs::write(&old, b"old-binary").unwrap();
-        assert!(old.exists());
-        cleanup_old_executable(&exe);
+        std::fs::write(&cli, b"old-cli").unwrap();
+        std::fs::write(&cli_new, b"new-cli").unwrap();
+        write_update_txn_journal(
+            &exe,
+            UpdateTxnJournal {
+                phase: UpdateTxnPhase::Preparing,
+                cli_mode: UpdateCliMode::Replaced,
+                prev_seq: 1,
+                new_seq: 2,
+            },
+        )
+        .unwrap();
+        cleanup_old_executable_with_state_path(&exe, Some(&state_path));
+        assert_eq!(std::fs::read(&cli).unwrap(), b"new-cli");
+        assert!(std::fs::read_to_string(&state_path).unwrap().contains("2"));
         assert!(!old.exists());
+        assert!(!cli_old.exists());
+        assert!(!cli_new.exists());
+        assert!(!journal.exists());
+
+        // 3. Crash during `rolling_back` BEFORE main restored: must restore BOTH main AND CLI AND prev_seq!
+        std::fs::write(&exe, b"new-binary").unwrap();
+        std::fs::write(&old, b"old-binary").unwrap();
+        std::fs::write(&cli, b"new-cli").unwrap();
+        std::fs::write(&cli_old, b"old-cli").unwrap();
+        write_update_txn_journal(
+            &exe,
+            UpdateTxnJournal {
+                phase: UpdateTxnPhase::RollingBack,
+                cli_mode: UpdateCliMode::Replaced,
+                prev_seq: 1,
+                new_seq: 2,
+            },
+        )
+        .unwrap();
+        cleanup_old_executable_with_state_path(&exe, Some(&state_path));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-binary");
+        assert_eq!(std::fs::read(&cli).unwrap(), b"old-cli");
+        assert!(std::fs::read_to_string(&state_path).unwrap().contains("1"));
+        assert!(!journal.exists());
+
+        // 4. Malformed journal -> returns false and preserves backups!
+        std::fs::write(&old, b"keep-me").unwrap();
+        std::fs::write(&journal, "phase=corrupt\n").unwrap();
+        assert!(!recover_interrupted_update(&exe, Some(&state_path)));
+        assert!(old.exists());
+        let _ = std::fs::remove_file(&journal);
+        let _ = std::fs::remove_file(&old);
+
+        // 5. Missing vkey-cli.exe with only vkey-cli.exe.old present (no journal) -> recovers backup!
+        std::fs::remove_file(&cli).unwrap();
+        std::fs::write(&cli_old, b"recovered-cli").unwrap();
+        cleanup_old_executable_with_state_path(&exe, Some(&state_path));
+        assert_eq!(std::fs::read(&cli).unwrap(), b"recovered-cli");
+        assert!(!cli_old.exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -163,10 +163,11 @@ impl VkeyConfig {
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = std::fs::read_to_string(path)?;
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(ConfigError::Io(err)),
+        };
         let mut cfg: Self = serde_json::from_str(&raw)?;
         if cfg.device_id.trim().is_empty() {
             cfg.device_id = Uuid::new_v4().to_string();
