@@ -3,8 +3,8 @@
 //! Favorites, Folders, real-time search, clipboard copy with toast, and SSH Agent status.
 
 use crate::components::{
-    brand_badge, card, divider_h, divider_v_full, feedback_banner, icon_btn, icon_btn_opt,
-    status_dot, sync_status_pill,
+    brand_badge, card, divider_h, divider_v_full, feedback_banner, icon_btn_opt, status_dot,
+    sync_status_pill,
 };
 use crate::icons::{self, ic};
 use crate::theme::{
@@ -799,7 +799,10 @@ fn view_inspector(s: &UiState, item: &VaultItem, p: &Palette) -> El {
 }
 
 pub fn view_vault(s: &UiState, p: &Palette) -> El {
-    let any_busy = s.busy_label.is_some();
+    let update_handoff = s.is_update_handoff_active();
+    let any_busy = s.busy_label.is_some() || update_handoff;
+    let daemon_disconnected = s.status.is_none();
+    let rpc_disabled = any_busy || daemon_disconnected;
 
     // 1. Global Desktop Toolbar
     let brand = row()
@@ -817,18 +820,25 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
             .border(1.0, p.outline_variant)
             .child(text("Ctrl K").font(MONO_SM).color(p.on_surface_variant))
     } else {
-        el().key("vault-search-clear")
+        let mut clear_btn = el()
+            .key("vault-search-clear")
             .label("清空搜索")
             .size(22.0, 22.0)
             .radius(R_DEFAULT)
             .center()
-            .hover_fill(p.hover_surface)
-            .focusable(true)
-            .on_press(|st: &mut UiState| st.clear_search())
-            .child(ic(&icons::CLOSE, 14.0, p.on_surface_variant))
+            .child(ic(&icons::CLOSE, 14.0, p.on_surface_variant));
+        if update_handoff {
+            clear_btn = clear_btn.opacity(0.45);
+        } else {
+            clear_btn = clear_btn
+                .hover_fill(p.hover_surface)
+                .focusable(true)
+                .on_press(|st: &mut UiState| st.clear_search());
+        }
+        clear_btn
     };
 
-    let searchbar = row()
+    let mut searchbar = row()
         .min_w(0.0)
         .grow(1.0)
         .px(12.0)
@@ -851,6 +861,9 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
                 .on_edit(|st: &mut UiState| &mut st.search_input),
         )
         .child(search_trailing);
+    if update_handoff {
+        searchbar = searchbar.inert().opacity(0.65);
+    }
 
     let (pill_label, pill_dot) = s.sync_pill_content(p);
 
@@ -858,25 +871,28 @@ pub fn view_vault(s: &UiState, p: &Palette) -> El {
         .gap(GUTTER_SM)
         .center_y()
         .child(sync_status_pill(p, pill_label, pill_dot))
+        .child(s.toolbar_update_button("hdr-update", p))
         .child(icon_btn_opt(
             "hdr-sync",
             "立即同步",
             &icons::SYNC,
-            any_busy,
+            rpc_disabled,
             p,
             UiState::do_sync,
         ))
-        .child(icon_btn(
+        .child(icon_btn_opt(
             "hdr-lock",
             "锁定保险库",
             &icons::LOCK,
+            update_handoff,
             p,
             UiState::do_lock,
         ))
-        .child(icon_btn(
+        .child(icon_btn_opt(
             "hdr-settings",
             "设置",
             &icons::SETTINGS,
+            update_handoff,
             p,
             |st: &mut UiState| st.navigate_to(Screen::Settings),
         ));

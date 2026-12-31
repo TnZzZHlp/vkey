@@ -43,8 +43,6 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
     let daemon_disconnected = s.status.is_none();
     let rpc_disabled = any_busy || daemon_disconnected;
     let sync_busy = s.is_busy_with(AsyncRpcKind::Sync);
-    let check_busy = s.is_busy_with(AsyncRpcKind::CheckUpdate);
-    let apply_busy = s.is_busy_with(AsyncRpcKind::ApplyUpdate);
 
     // 1. Global Toolbar matching `Settings.html`
     let left_hdr = row()
@@ -75,6 +73,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .gap(GUTTER_SM)
         .center_y()
         .child(sync_status_pill(p, pill_label, pill_dot))
+        .child(s.toolbar_update_button("set-update", p))
         .child(icon_btn_opt(
             "set-sync",
             "立即同步",
@@ -443,10 +442,6 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .as_ref()
         .and_then(|st| st.update.release_notes.clone())
         .filter(|n| !n.trim().is_empty());
-    let can_apply_update = s
-        .status
-        .as_ref()
-        .is_some_and(|st| st.update.ready_to_apply || st.update.available_version.is_some());
 
     let cache_action = if s.confirm_clear_cache {
         row()
@@ -513,20 +508,45 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         ))
     };
 
-    let mut version_meta = row()
-        .gap(GUTTER_SM)
-        .center_y()
-        .child(text("应用版本").font(LABEL_LG).color(p.on_surface))
-        .child(text(version_str).font(MONO_SM).color(p.on_surface_variant));
-    if let Some(ver) = &available_ver {
-        version_meta = version_meta.child(
+    let mut version_col = col()
+        .key("settings-version-row")
+        .w_full()
+        .px(GUTTER_MD)
+        .py(12.0)
+        .gap(GUTTER_XS)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .justify_between()
+                .center_y()
+                .gap(GUTTER_SM)
+                .child(text("应用版本").font(LABEL_LG).color(p.on_surface))
+                .child(
+                    text(version_str)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(MONO_SM)
+                        .color(p.on_surface_variant),
+                ),
+        );
+    if let Some(ver) = available_ver
+        .as_deref()
+        .map(|v| v.trim().trim_start_matches('v'))
+        .filter(|v| !v.is_empty())
+    {
+        version_col = version_col.child(
             el().key("update-available-badge")
+                .label(format!("发现新版本 v{ver}"))
+                .max_w(280.0)
                 .px(GUTTER_SM)
                 .py(2.0)
                 .radius(R_FULL)
                 .fill(p.secondary_container)
                 .child(
                     text(format!("新版本 v{ver}"))
+                        .min_w(0.0)
+                        .truncate()
                         .font(MONO_SM)
                         .color(p.on_secondary_container),
                 ),
@@ -557,42 +577,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
             ),
         ))
         .child(divider_h(p))
-        .child(
-            col()
-                .key("settings-version-row")
-                .w_full()
-                .px(GUTTER_MD)
-                .py(12.0)
-                .gap(GUTTER_SM)
-                .child(version_meta)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(GUTTER_XS)
-                        .child(secondary_btn_opt(
-                            "btn-check-update",
-                            if check_busy { "检查中…" } else { "检查更新" },
-                            None,
-                            rpc_disabled,
-                            p,
-                            UiState::do_check_update,
-                        ))
-                        .child(secondary_btn_opt(
-                            "btn-apply-update",
-                            if s.pending_quit || s.update_handoff_confirming.is_some() {
-                                "正在重启…"
-                            } else if apply_busy {
-                                "更新中…"
-                            } else {
-                                "应用更新"
-                            },
-                            None,
-                            rpc_disabled || !can_apply_update,
-                            p,
-                            UiState::do_apply_update,
-                        )),
-                ),
-        );
+        .child(version_col);
 
     if let Some(notes) = release_notes {
         danger_card = danger_card.child(

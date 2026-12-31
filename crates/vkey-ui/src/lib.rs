@@ -230,8 +230,9 @@ pub struct UiState {
     /// Tracks a daemon version mismatch the user explicitly dismissed so it doesn't pop back
     /// on every status refresh unless the daemon version changes again.
     pub(crate) dismissed_mismatch_version: Option<String>,
-    /// Last observed daemon version string for watchdog redraw detection across all screens.
-    pub(crate) last_observed_daemon_version: Option<String>,
+    /// Last observed daemon update state `(current_version, available_version, ready_to_apply)`
+    /// for watchdog redraw detection across all screens.
+    pub(crate) last_observed_update_state: Option<(String, Option<String>, bool)>,
     /// Tracks whether the most recent sync attempt failed (shown inside the top status pill).
     pub(crate) last_sync_error: bool,
     /// Last `DaemonStatus::sync_revision` observed from daemon (used to clear stale UI errors after tray sync).
@@ -302,7 +303,7 @@ impl Default for UiState {
             banner: None,
             daemon_version_mismatch: None,
             dismissed_mismatch_version: None,
-            last_observed_daemon_version: None,
+            last_observed_update_state: None,
             last_sync_error: false,
             last_seen_sync_revision: 0,
             pending_sync_base_revision: 0,
@@ -439,6 +440,9 @@ impl UiState {
     }
 
     pub(crate) fn clear_search(&mut self) {
+        if self.is_update_handoff_active() {
+            return;
+        }
         self.search_input = single_line_edit("", false);
         self.last_search_query.clear();
         self.ensure_valid_selection();
@@ -510,6 +514,123 @@ impl UiState {
         self.status = Some(st);
     }
 
+    pub(crate) fn toolbar_update_descriptor(&self) -> (String, String, bool, bool, bool) {
+        let update_handoff = self.is_update_handoff_active();
+        let any_busy = self.busy_label.is_some() || update_handoff;
+        let daemon_disconnected = self.status.is_none();
+        let rpc_disabled = any_busy || daemon_disconnected;
+        let check_busy = self.is_busy_with(AsyncRpcKind::CheckUpdate);
+        let apply_busy = self.is_busy_with(AsyncRpcKind::ApplyUpdate);
+        let available_ver = self
+            .status
+            .as_ref()
+            .and_then(|st| st.update.available_version.as_deref())
+            .map(|v| v.trim().trim_start_matches('v'))
+            .filter(|v| !v.is_empty());
+        let can_apply_update = self
+            .status
+            .as_ref()
+            .is_some_and(|st| st.update.ready_to_apply || available_ver.is_some());
+
+        if self.pending_quit || self.update_handoff_confirming.is_some() {
+            (
+                "正在重启以完成更新".to_string(),
+                "正在重启…".to_string(),
+                true,
+                true,
+                true,
+            )
+        } else if apply_busy {
+            (
+                "正在下载并应用更新".to_string(),
+                "更新中…".to_string(),
+                true,
+                true,
+                true,
+            )
+        } else if check_busy {
+            (
+                "正在检查更新".to_string(),
+                "检查中…".to_string(),
+                false,
+                true,
+                false,
+            )
+        } else if can_apply_update {
+            let (a11y_label, label) = match available_ver {
+                Some(v) => (format!("应用更新，版本 v{v}"), format!("更新 v{v}")),
+                None => ("立即应用更新".to_string(), "立即更新".to_string()),
+            };
+            (a11y_label, label, true, rpc_disabled, true)
+        } else {
+            (
+                "检查更新".to_string(),
+                "检查更新".to_string(),
+                false,
+                rpc_disabled,
+                false,
+            )
+        }
+    }
+
+    pub(crate) fn toolbar_update_button(&self, key: &'static str, p: &Palette) -> El {
+        let (a11y_label, label, highlight, disabled, is_apply) = self.toolbar_update_descriptor();
+        if is_apply {
+            components::toolbar_update_btn(
+                key,
+                a11y_label,
+                label,
+                highlight,
+                disabled,
+                p,
+                UiState::do_apply_update,
+            )
+        } else {
+            components::toolbar_update_btn(
+                key,
+                a11y_label,
+                label,
+                highlight,
+                disabled,
+                p,
+                UiState::do_check_update,
+            )
+        }
+    }
+
+    fn restore_vault_after_failed_update(&mut self, error_msg: String) {
+        if self.screen == Screen::Vault && self.vault_view_cleared_for_update {
+            if !self.verify_active_session() {
+                if self.banner.is_none() {
+                    self.banner = Some((true, error_msg));
+                }
+                return;
+            }
+            if self.vault_view_cleared_for_update && !self.reload_vault_items() {
+                if self.banner.is_none() {
+                    self.banner = Some((true, error_msg));
+                }
+                return;
+            }
+            self.banner = Some((true, error_msg));
+            return;
+        }
+        self.banner = Some((true, error_msg));
+    }
+
+    fn finish_update_handoff_timeout(&mut self, error_msg: String) {
+        self.update_handoff_confirming = None;
+        self.pending_update_versions = None;
+        if self.vault_view_cleared_for_update
+            || self.active_session_id.is_some()
+            || self.screen == Screen::Vault
+        {
+            self.wipe_vault_view();
+        }
+        self.status = None;
+        self.banner = Some((true, error_msg));
+    }
+
     pub(crate) fn sync_pill_content(&self, p: &Palette) -> (String, rune::Color) {
         self.sync_pill_content_at(p, current_unix_secs())
     }
@@ -569,7 +690,13 @@ impl UiState {
     }
 
     pub(crate) fn reload_vault_items(&mut self) -> bool {
-        match self.rpc(RpcRequest::ListVault) {
+        let Some(expected_session_id) = self.active_session_id else {
+            self.wipe_vault_view();
+            return false;
+        };
+        match self.rpc(RpcRequest::ListVaultForSession {
+            expected_session_id,
+        }) {
             Ok(RpcResponse::Vault { folders, items }) => {
                 self.folders = folders;
                 self.items = items;
@@ -577,8 +704,7 @@ impl UiState {
                 self.selected_detail = None;
                 self.detail_password_revealed = false;
                 self.ensure_valid_filter();
-                self.ensure_valid_selection();
-                true
+                self.ensure_valid_selection()
             }
             Ok(RpcResponse::Error { message }) | Err(message) => {
                 self.wipe_vault_view();
@@ -627,6 +753,26 @@ impl UiState {
                 self.wipe_vault_view();
                 false
             }
+        }
+    }
+
+    fn refresh_preserving_active_session(&mut self, reload_items: bool) {
+        if self.active_session_id.is_some() {
+            let had_status = self.status.is_some();
+            let prev_rev = self.last_seen_sync_revision;
+            if self.verify_active_session() && reload_items {
+                let already_reloaded = had_status
+                    && self.last_seen_sync_revision != prev_rev
+                    && self
+                        .status
+                        .as_ref()
+                        .is_some_and(|st| !st.last_sync_failed && st.last_sync_at.is_some());
+                if !already_reloaded {
+                    let _ = self.reload_vault_items();
+                }
+            }
+        } else {
+            self.refresh_from_daemon();
         }
     }
 
@@ -719,7 +865,7 @@ impl UiState {
         }
     }
 
-    pub(crate) fn ensure_valid_selection(&mut self) {
+    pub(crate) fn ensure_valid_selection(&mut self) -> bool {
         let visible_ids: Vec<String> = self
             .filtered_items()
             .into_iter()
@@ -735,7 +881,7 @@ impl UiState {
             self.detail_password_revealed = false;
             self.copy_toast = None;
         }
-        self.load_selected_detail();
+        self.load_selected_detail()
     }
 
     pub(crate) fn select_item(&mut self, id: String) {
@@ -746,28 +892,42 @@ impl UiState {
         self.load_selected_detail();
     }
 
-    pub(crate) fn load_selected_detail(&mut self) {
+    pub(crate) fn load_selected_detail(&mut self) -> bool {
         let Some(id) = self.selected_item_id.clone() else {
             self.selected_detail = None;
-            return;
+            return true;
         };
         if self.selected_detail.as_ref().is_some_and(|d| d.id == id) {
-            return;
+            return true;
         }
         if self.status.as_ref().is_none_or(|st| !st.unlocked) {
-            return;
+            return true;
         }
-        match self.rpc(RpcRequest::GetVaultItem { id }) {
+        let Some(expected_session_id) = self.active_session_id else {
+            self.wipe_vault_view();
+            return false;
+        };
+        match self.rpc(RpcRequest::GetVaultItemForSession {
+            id,
+            expected_session_id,
+        }) {
             Ok(RpcResponse::VaultItem(item)) => {
                 self.selected_detail = Some(item);
+                true
             }
             Ok(RpcResponse::Error { message }) | Err(message) => {
                 // Fail closed: if daemon locked or rejected reveal, wipe UI vault view immediately.
                 self.wipe_vault_view();
                 self.banner = Some((true, message));
+                false
             }
             _ => {
-                self.selected_detail = None;
+                self.wipe_vault_view();
+                self.banner = Some((
+                    true,
+                    "读取保险库详情时收到非预期的后台响应，请重新解锁".into(),
+                ));
+                false
             }
         }
     }
@@ -862,8 +1022,12 @@ impl UiState {
                 // Ignore any BackgroundStatus poll initiated before confirmation began so a stale
                 // response from the old daemon cannot prematurely abort handoff confirmation.
                 if ev.generation <= confirm.min_bg_generation {
-                    self.last_session_check = Instant::now();
-                    self.spawn_background_status_poll();
+                    if confirm.started_at.elapsed() >= Duration::from_secs(5) {
+                        self.finish_update_handoff_timeout(confirm.original_error);
+                    } else {
+                        self.last_session_check = Instant::now();
+                        self.spawn_background_status_poll();
+                    }
                     return;
                 }
                 match ev.result {
@@ -883,19 +1047,18 @@ impl UiState {
                                 format!("后台服务已升级至 v{daemon_ver}，正在重启界面…"),
                             ));
                             self.pending_quit = true;
+                        } else if confirm.started_at.elapsed() >= Duration::from_secs(5) {
+                            self.finish_update_handoff_timeout(confirm.original_error);
                         } else if confirm.started_at.elapsed() >= Duration::from_secs(2) {
                             self.update_handoff_confirming = None;
                             self.pending_update_versions = None;
                             self.apply_daemon_status(st);
-                            self.banner = Some((true, confirm.original_error));
+                            self.restore_vault_after_failed_update(confirm.original_error);
                         }
                     }
                     _ => {
                         if confirm.started_at.elapsed() >= Duration::from_secs(5) {
-                            self.update_handoff_confirming = None;
-                            self.pending_update_versions = None;
-                            self.status = None;
-                            self.banner = Some((true, confirm.original_error));
+                            self.finish_update_handoff_timeout(confirm.original_error);
                         }
                     }
                 }
@@ -979,7 +1142,7 @@ impl UiState {
                     {
                         self.banner = None;
                     }
-                    self.refresh_from_daemon();
+                    self.refresh_preserving_active_session(true);
                 }
                 Ok(RpcResponse::SyncError {
                     message,
@@ -1016,7 +1179,7 @@ impl UiState {
                             None => format!("已是最新版本 v{}", u.current_version),
                         },
                     ));
-                    self.refresh_from_daemon();
+                    self.refresh_preserving_active_session(false);
                 }
                 Ok(RpcResponse::Error { message }) | Err(message) => {
                     self.banner = Some((true, message));
@@ -1033,7 +1196,7 @@ impl UiState {
                 Ok(RpcResponse::Error { message }) => {
                     self.update_handoff_confirming = None;
                     self.pending_update_versions = None;
-                    self.banner = Some((true, message));
+                    self.restore_vault_after_failed_update(message);
                 }
                 Err(message) => {
                     // Transport failure may mean the daemon already committed the update and
@@ -1056,7 +1219,13 @@ impl UiState {
                     self.last_session_check = Instant::now();
                     self.spawn_background_status_poll();
                 }
-                _ => {}
+                _ => {
+                    self.update_handoff_confirming = None;
+                    self.pending_update_versions = None;
+                    self.restore_vault_after_failed_update(
+                        "更新时收到非预期的后台响应，请重试".into(),
+                    );
+                }
             },
             AsyncRpcKind::BackgroundStatus => {}
         }
@@ -1187,7 +1356,7 @@ impl UiState {
                 self.last_sync_error = false;
                 self.last_sync_display_key = None;
                 self.banner = Some((false, message));
-                self.refresh_from_daemon();
+                self.refresh_preserving_active_session(false);
             }
             Ok(RpcResponse::Error { message }) | Err(message) => self.banner = Some((true, message)),
             _ => {}
@@ -1371,10 +1540,7 @@ pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
     // the replacement daemon version.
     if let Some(confirm) = s.update_handoff_confirming.clone() {
         if confirm.started_at.elapsed() >= Duration::from_secs(5) {
-            s.update_handoff_confirming = None;
-            s.pending_update_versions = None;
-            s.status = None;
-            s.banner = Some((true, confirm.original_error));
+            s.finish_update_handoff_timeout(confirm.original_error);
             dirty = true;
         } else if s.last_session_check.elapsed() >= Duration::from_millis(500) {
             s.last_session_check = Instant::now();
@@ -1404,13 +1570,20 @@ pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
         }
     }
 
-    // Ensure daemon version / mismatch changes always trigger a redraw on every screen.
-    let observed_ver = s
-        .status
-        .as_ref()
-        .map(|st| st.update.current_version.trim().to_string());
-    if s.last_observed_daemon_version != observed_ver {
-        s.last_observed_daemon_version = observed_ver;
+    // Ensure daemon version, mismatch, or newly discovered update availability always triggers a
+    // redraw on every screen (including when detected via tray/auto-check in the background).
+    let observed_update = s.status.as_ref().map(|st| {
+        (
+            st.update.current_version.trim().to_string(),
+            st.update
+                .available_version
+                .as_deref()
+                .map(|v| v.trim().to_string()),
+            st.update.ready_to_apply,
+        )
+    });
+    if s.last_observed_update_state != observed_update {
+        s.last_observed_update_state = observed_update;
         dirty = true;
     }
 
@@ -1419,6 +1592,9 @@ pub(crate) fn poll_session_watchdog_at(s: &mut UiState, now_sec: u64) -> bool {
 
 pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.screen == Screen::Vault && ev.is_command('k') {
+        if s.is_update_handoff_active() {
+            return true;
+        }
         tx.focus("vault-search-input", true);
         return true;
     }
@@ -1439,6 +1615,9 @@ pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> 
                 }
             }
             Screen::Vault => {
+                if s.is_update_handoff_active() {
+                    return true;
+                }
                 if !s.search_input.text.is_empty() {
                     s.clear_search();
                     return true;
@@ -1586,7 +1765,7 @@ mod tests {
             banner: None,
             daemon_version_mismatch: None,
             dismissed_mismatch_version: None,
-            last_observed_daemon_version: None,
+            last_observed_update_state: None,
             last_sync_error: false,
             last_seen_sync_revision: 0,
             pending_sync_base_revision: 0,
@@ -2329,6 +2508,7 @@ mod tests {
         let vault_rects = [
             vrt.presented("vault-search-input").unwrap().0,
             vrt.presented("sync-status-pill").unwrap().0,
+            vrt.presented("hdr-update").unwrap().0,
             vrt.presented("hdr-sync").unwrap().0,
             vrt.presented("hdr-lock").unwrap().0,
             vrt.presented("hdr-settings").unwrap().0,
@@ -2337,8 +2517,10 @@ mod tests {
             assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0);
             assert!(x + w <= 900.0 && y + h <= 100.0);
         }
-        // Badge must remain readable and not crushed
+        // Search input and badges must remain readable and not crushed
+        assert!(vault_rects[0][2] >= 120.0);
         assert!(vault_rects[1][2] >= 80.0);
+        assert!(vault_rects[2][2] >= 60.0);
         // Adjacent toolbar controls must not overlap horizontally
         for pair in vault_rects.windows(2) {
             assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5);
@@ -2353,6 +2535,7 @@ mod tests {
         let settings_rects = [
             srt.presented("btn-back-vault").unwrap().0,
             srt.presented("sync-status-pill").unwrap().0,
+            srt.presented("set-update").unwrap().0,
             srt.presented("set-sync").unwrap().0,
             srt.presented("set-lock").unwrap().0,
         ];
@@ -2361,10 +2544,14 @@ mod tests {
             assert!(x + w <= 900.0 && y + h <= 100.0);
         }
         assert!(settings_rects[1][2] >= 80.0);
+        assert!(settings_rects[2][2] >= 60.0);
         for pair in settings_rects.windows(2) {
             assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5);
         }
         assert!(srt.find("settings-banner").is_none());
+        assert!(srt.find("btn-check-update").is_none());
+        assert!(srt.find("btn-apply-update").is_none());
+        assert!(srt.find("settings-version-row").is_some());
     }
 
     #[test]
@@ -2429,7 +2616,7 @@ mod tests {
         let server_handle = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut handled = 0usize;
-            while handled < 3 && !stop_srv.load(Ordering::Relaxed) && Instant::now() < deadline {
+            while handled < 2 && !stop_srv.load(Ordering::Relaxed) && Instant::now() < deadline {
                 let mut stream = match listener.accept() {
                     Ok((s, _)) => s,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2510,7 +2697,7 @@ mod tests {
                         },
                     }),
                     RpcRequest::GetSettings => RpcResponse::Settings(VkeyConfig::default()),
-                    RpcRequest::ListVault => RpcResponse::Vault {
+                    RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
                         folders: vec![],
                         items: vec![],
                     },
@@ -2521,7 +2708,7 @@ mod tests {
                 stream.write_all(&resp2).unwrap();
                 handled += 1;
             }
-            assert_eq!(handled, 3, "expected Status, GetSettings, and ListVault RPCs");
+            assert_eq!(handled, 2, "expected Status and ListVaultForSession RPCs");
         });
 
         let mut st = sample_state(Screen::Vault);
@@ -2942,6 +3129,1225 @@ mod tests {
             screen_settings::format_settings_version(Some(UI_VERSION)),
             format!("v{UI_VERSION}")
         );
+    }
+
+    #[test]
+    fn toolbar_update_button_layout_and_actions_on_vault_and_settings() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let make_status = |available_version: Option<&str>, ready_to_apply: bool| DaemonStatus {
+            unlocked: true,
+            session_id: Some(7),
+            email: "alice@studio.dev".into(),
+            server_url: "https://vault.bitwarden.com".into(),
+            key_count: 1,
+            item_count: 2,
+            cache_bytes: 128,
+            last_sync_at: Some(1_700_000_000),
+            last_sync_failed: false,
+            sync_revision: 1,
+            agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+            },
+            windows_hello_available: false,
+            windows_hello_enabled: false,
+            has_dpapi_wrapped_key: false,
+            session_monitor_active: true,
+            update: vkey_ipc::UpdateInfo {
+                current_version: UI_VERSION.into(),
+                available_version: available_version.map(ToOwned::to_owned),
+                release_notes: Some("Bug fixes".into()),
+                ready_to_apply,
+            },
+        };
+
+        // 1. No update available: clicking `hdr-update` triggers CheckUpdate.
+        let mut vault_idle = sample_state(Screen::Vault);
+        vault_idle.active_session_id = Some(7);
+        vault_idle.status = Some(make_status(None, false));
+        let mut vrt_idle = Runtime::new(vault_idle, view, (900.0, 580.0), env);
+        vrt_idle.frame(0.0);
+        vrt_idle.click("hdr-update");
+        assert_eq!(vrt_idle.state.busy_kind, Some(AsyncRpcKind::CheckUpdate));
+
+        // 2. Long pre-release available version: layout stays clean at 900x580 and click triggers ApplyUpdate.
+        let mut vault_avail = sample_state(Screen::Vault);
+        vault_avail.active_session_id = Some(7);
+        vault_avail.status = Some(make_status(Some("9.9.9-beta.123456"), true));
+        let mut vrt_avail = Runtime::new(vault_avail, view, (900.0, 580.0), env);
+        vrt_avail.frame(0.0);
+        let vault_rects = [
+            vrt_avail.presented("vault-search-input").unwrap().0,
+            vrt_avail.presented("sync-status-pill").unwrap().0,
+            vrt_avail.presented("hdr-update").unwrap().0,
+            vrt_avail.presented("hdr-sync").unwrap().0,
+            vrt_avail.presented("hdr-lock").unwrap().0,
+            vrt_avail.presented("hdr-settings").unwrap().0,
+        ];
+        for [x, y, w, h] in vault_rects {
+            assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0);
+            assert!(x + w <= 900.0 && y + h <= 100.0);
+        }
+        assert!(vault_rects[0][2] >= 120.0);
+        assert!(vault_rects[2][2] <= 140.5);
+        for pair in vault_rects.windows(2) {
+            assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5);
+        }
+
+        vrt_avail.click("hdr-update");
+        assert_eq!(vrt_avail.state.busy_kind, Some(AsyncRpcKind::ApplyUpdate));
+        assert!(vrt_avail.state.items.is_empty());
+        assert!(vrt_avail.state.vault_view_cleared_for_update);
+
+        // During update handoff on Vault, clicking `hdr-settings` must be disabled.
+        vrt_avail.frame(0.0);
+        vrt_avail.click("hdr-settings");
+        assert_eq!(vrt_avail.state.screen, Screen::Vault);
+
+        // 3. Settings screen: toolbar has `set-update`, card removes old buttons but keeps version & badge.
+        let mut settings_avail = sample_state(Screen::Settings);
+        settings_avail.status = Some(make_status(Some("9.9.9"), true));
+        let mut srt = Runtime::new(settings_avail, view, (900.0, 580.0), env);
+        srt.frame(0.0);
+        assert!(srt.find("set-update").is_some());
+        assert!(srt.find("btn-check-update").is_none());
+        assert!(srt.find("btn-apply-update").is_none());
+        assert!(srt.find("settings-version-row").is_some());
+        assert!(srt.find("update-available-badge").is_some());
+    }
+
+    #[test]
+    fn watchdog_redraws_when_available_update_changes_in_background() {
+        let mut st = sample_state(Screen::Vault);
+        let mut daemon_st = DaemonStatus {
+            unlocked: true,
+            session_id: Some(1),
+            email: "alice@studio.dev".into(),
+            server_url: "https://vault.bitwarden.com".into(),
+            key_count: 1,
+            item_count: 1,
+            cache_bytes: 128,
+            last_sync_at: None,
+            last_sync_failed: false,
+            sync_revision: 0,
+            agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+            },
+            windows_hello_available: false,
+            windows_hello_enabled: false,
+            has_dpapi_wrapped_key: false,
+            session_monitor_active: true,
+            update: vkey_ipc::UpdateInfo {
+                current_version: UI_VERSION.into(),
+                available_version: None,
+                release_notes: None,
+                ready_to_apply: false,
+            },
+        };
+        st.apply_daemon_status(daemon_st.clone());
+        assert!(poll_session_watchdog_at(&mut st, 1_700_000_000));
+        assert!(!poll_session_watchdog_at(&mut st, 1_700_000_000));
+
+        // Background auto-check discovers a new version while current_version stays unchanged.
+        daemon_st.update.available_version = Some("9.9.9".into());
+        st.apply_daemon_status(daemon_st.clone());
+        assert!(poll_session_watchdog_at(&mut st, 1_700_000_000));
+        assert!(!poll_session_watchdog_at(&mut st, 1_700_000_000));
+
+        // Marking ready_to_apply also triggers a redraw.
+        daemon_st.update.ready_to_apply = true;
+        st.apply_daemon_status(daemon_st);
+        assert!(poll_session_watchdog_at(&mut st, 1_700_000_000));
+    }
+
+    #[test]
+    fn vault_failed_apply_update_fails_closed_when_reload_fails() {
+        let mut st = sample_state(Screen::Vault);
+        st.active_session_id = Some(42);
+        st.do_apply_update();
+        let update_gen = st.update_rpc_generation;
+        assert!(st.vault_view_cleared_for_update);
+        assert!(st.items.is_empty());
+
+        // ApplyUpdate returns error while ctl_pipe points to nonexistent socket -> verify_active_session
+        // fails closed to Unlock instead of leaving an empty Vault screen.
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Error {
+                message: "验签失败".into(),
+            }),
+        });
+        assert!(!st.pending_quit);
+        assert_eq!(st.screen, Screen::Unlock);
+        assert!(!st.vault_view_cleared_for_update);
+        assert!(st.banner.as_ref().is_some_and(|(is_err, _)| *is_err));
+    }
+
+    #[cfg(unix)]
+    struct MockCtlServer {
+        _temp_dir: std::path::PathBuf,
+        sock_path: String,
+        token_path: std::path::PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl MockCtlServer {
+        fn start<F>(max_requests: usize, handler: F) -> Self
+        where
+            F: Fn(RpcRequest) -> RpcResponse + Send + 'static,
+        {
+            use std::io::{Read, Write};
+            use std::os::unix::net::UnixListener;
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+            use vkey_ipc::{
+                IpcRequestEnvelope, IpcResponseEnvelope, compute_server_proof, verify_client_proof,
+            };
+
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let unique_nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let temp_dir = std::env::temp_dir().join(format!(
+                "vkey-ui-mock-ctl-{}-{unique_nanos}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&temp_dir).unwrap();
+            let sock_path = temp_dir.join("ctl.sock");
+            let token_path = temp_dir.join("ipc.token");
+            let test_token = "unit-test-mock-token-0123456789abcdef";
+            std::fs::write(&token_path, test_token).unwrap();
+
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = stop.clone();
+
+            let handle = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut handled = 0usize;
+                while handled < max_requests
+                    && !stop_srv.load(Ordering::Relaxed)
+                    && Instant::now() < deadline
+                {
+                    let mut stream = match listener.accept() {
+                        Ok((s, _)) => s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(e) => panic!("accept failed: {e}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+
+                    let mut len_buf = [0u8; 4];
+                    stream.read_exact(&mut len_buf).unwrap();
+                    let mut buf = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+                    stream.read_exact(&mut buf).unwrap();
+                    let IpcRequestEnvelope::Challenge { client_nonce } =
+                        serde_json::from_slice(&buf).unwrap()
+                    else {
+                        panic!("expected challenge");
+                    };
+                    let server_nonce = format!("srv-nonce-{handled}");
+                    let proof = compute_server_proof(test_token, &client_nonce, &server_nonce);
+                    let resp1 = serde_json::to_vec(&IpcResponseEnvelope::ChallengeResponse {
+                        server_nonce: server_nonce.clone(),
+                        server_proof: proof,
+                    })
+                    .unwrap();
+                    stream
+                        .write_all(&(resp1.len() as u32).to_be_bytes())
+                        .unwrap();
+                    stream.write_all(&resp1).unwrap();
+
+                    stream.read_exact(&mut len_buf).unwrap();
+                    let mut buf2 = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+                    stream.read_exact(&mut buf2).unwrap();
+                    let IpcRequestEnvelope::Call {
+                        client_proof,
+                        request_json,
+                    } = serde_json::from_slice(&buf2).unwrap()
+                    else {
+                        panic!("expected call");
+                    };
+                    assert!(verify_client_proof(
+                        test_token,
+                        &client_nonce,
+                        &server_nonce,
+                        &request_json.0,
+                        &client_proof
+                    ));
+
+                    let request: RpcRequest = serde_json::from_str(&request_json.0).unwrap();
+                    let rpc_resp = handler(request);
+                    let resp2 = serde_json::to_vec(&IpcResponseEnvelope::Response {
+                        response: rpc_resp,
+                    })
+                    .unwrap();
+                    stream
+                        .write_all(&(resp2.len() as u32).to_be_bytes())
+                        .unwrap();
+                    stream.write_all(&resp2).unwrap();
+                    handled += 1;
+                }
+            });
+
+            Self {
+                _temp_dir: temp_dir,
+                sock_path: sock_path.to_string_lossy().into_owned(),
+                token_path,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for MockCtlServer {
+        fn drop(&mut self) {
+            self.stop
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            let _ = std::fs::remove_dir_all(&self._temp_dir);
+        }
+    }
+
+    fn make_test_daemon_status(
+        unlocked: bool,
+        session_id: Option<u64>,
+        current_version: &str,
+        available_version: Option<&str>,
+        ready_to_apply: bool,
+    ) -> DaemonStatus {
+        DaemonStatus {
+            unlocked,
+            session_id,
+            email: "alice@studio.dev".into(),
+            server_url: "https://vault.bitwarden.com".into(),
+            key_count: 1,
+            item_count: 1,
+            cache_bytes: 128,
+            last_sync_at: Some(1_700_000_000),
+            last_sync_failed: false,
+            sync_revision: 1,
+            agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
+                pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
+            },
+            windows_hello_available: false,
+            windows_hello_enabled: false,
+            has_dpapi_wrapped_key: false,
+            session_monitor_active: true,
+            update: vkey_ipc::UpdateInfo {
+                current_version: current_version.into(),
+                available_version: available_version.map(ToOwned::to_owned),
+                release_notes: Some("Security & stability improvements".into()),
+                ready_to_apply,
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_failed_apply_update_restores_items_when_original_session_valid() {
+        let mut st = sample_state(Screen::Vault);
+        let original_item = st.selected_detail.clone().unwrap();
+        let original_summaries = st.items.clone();
+        let srv = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(42),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            )),
+            RpcRequest::ListVaultForSession {
+                expected_session_id,
+            } => {
+                assert_eq!(expected_session_id, 42);
+                RpcResponse::Vault {
+                    folders: vec![],
+                    items: original_summaries.clone(),
+                }
+            }
+            RpcRequest::GetVaultItemForSession {
+                expected_session_id,
+                ..
+            } => {
+                assert_eq!(expected_session_id, 42);
+                RpcResponse::VaultItem(original_item.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st.ctl_pipe = Some(srv.sock_path.clone());
+        st.ipc_token_path = srv.token_path.clone();
+        st.active_session_id = Some(42);
+        st.status = Some(make_test_daemon_status(
+            true,
+            Some(42),
+            UI_VERSION,
+            Some("9.9.9"),
+            true,
+        ));
+        st.vault_view_cleared_for_update = true;
+        st.items.clear();
+        st.selected_detail = None;
+        st.busy_label = Some("正在下载并验签更新…");
+        st.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let update_gen = st.update_rpc_generation;
+
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Error {
+                message: "验签失败".into(),
+            }),
+        });
+
+        assert_eq!(st.screen, Screen::Vault);
+        assert!(!st.vault_view_cleared_for_update);
+        assert_eq!(st.items.len(), 2);
+        assert_eq!(st.banner, Some((true, "验签失败".into())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_failed_apply_update_fails_closed_when_daemon_session_changed_or_locked() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Case A: daemon session changed from 42 -> 99 -> must NOT call ListVault and must return to Unlock.
+        let list_called = Arc::new(AtomicBool::new(false));
+        let list_called_srv = list_called.clone();
+        let srv_changed = MockCtlServer::start(2, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(99),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            )),
+            RpcRequest::ListVaultForSession { .. } => {
+                list_called_srv.store(true, Ordering::SeqCst);
+                RpcResponse::Vault {
+                    folders: vec![],
+                    items: vec![],
+                }
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        let mut st = sample_state(Screen::Vault);
+        st.ctl_pipe = Some(srv_changed.sock_path.clone());
+        st.ipc_token_path = srv_changed.token_path.clone();
+        st.active_session_id = Some(42);
+        st.vault_view_cleared_for_update = true;
+        st.items.clear();
+        st.busy_label = Some("正在下载并验签更新…");
+        st.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let update_gen = st.update_rpc_generation;
+
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Error {
+                message: "验签失败".into(),
+            }),
+        });
+        assert_eq!(st.screen, Screen::Unlock);
+        assert!(st.active_session_id.is_none());
+        assert!(st.items.is_empty());
+        assert!(!list_called.load(Ordering::SeqCst));
+        assert!(
+            st.banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg.contains("会话已变更"))
+        );
+
+        // Case B: daemon locked -> fails closed to Unlock.
+        let srv_locked = MockCtlServer::start(1, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                false,
+                None,
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            )),
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        let mut st2 = sample_state(Screen::Vault);
+        st2.ctl_pipe = Some(srv_locked.sock_path.clone());
+        st2.ipc_token_path = srv_locked.token_path.clone();
+        st2.active_session_id = Some(42);
+        st2.vault_view_cleared_for_update = true;
+        st2.items.clear();
+        st2.busy_label = Some("正在下载并验签更新…");
+        st2.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let update_gen2 = st2.update_rpc_generation;
+
+        st2.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen2,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Error {
+                message: "验签失败".into(),
+            }),
+        });
+        assert_eq!(st2.screen, Screen::Unlock);
+        assert!(st2.active_session_id.is_none());
+        assert!(!st2.vault_view_cleared_for_update);
+
+        // Case C: TOCTOU between Status (ok, session 42) and ListVault (daemon rejects mismatched session).
+        let srv_toctou = MockCtlServer::start(2, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(42),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            )),
+            RpcRequest::ListVaultForSession {
+                expected_session_id,
+            } => {
+                assert_eq!(expected_session_id, 42);
+                RpcResponse::Error {
+                    message: "后台保险库会话已变更，请重新解锁".into(),
+                }
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        let mut st3 = sample_state(Screen::Vault);
+        st3.ctl_pipe = Some(srv_toctou.sock_path.clone());
+        st3.ipc_token_path = srv_toctou.token_path.clone();
+        st3.active_session_id = Some(42);
+        st3.vault_view_cleared_for_update = true;
+        st3.items.clear();
+        st3.busy_label = Some("正在下载并验签更新…");
+        st3.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let update_gen3 = st3.update_rpc_generation;
+
+        st3.handle_async_rpc_event(AsyncRpcEvent {
+            generation: update_gen3,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Error {
+                message: "验签失败".into(),
+            }),
+        });
+        assert_eq!(st3.screen, Screen::Unlock);
+        assert!(st3.active_session_id.is_none());
+        assert!(st3.items.is_empty());
+        assert!(
+            st3.banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg.contains("会话已变更"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_update_success_fails_closed_when_daemon_session_changed() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let list_called = Arc::new(AtomicBool::new(false));
+        let list_called_srv = list_called.clone();
+        let srv = MockCtlServer::start(2, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(99),
+                UI_VERSION,
+                Some("9.9.9"),
+                false,
+            )),
+            RpcRequest::ListVault | RpcRequest::ListVaultForSession { .. } => {
+                list_called_srv.store(true, Ordering::SeqCst);
+                RpcResponse::Vault {
+                    folders: vec![],
+                    items: vec![],
+                }
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+
+        let mut st = sample_state(Screen::Vault);
+        st.ctl_pipe = Some(srv.sock_path.clone());
+        st.ipc_token_path = srv.token_path.clone();
+        st.active_session_id = Some(42);
+        st.busy_label = Some("正在检查更新…");
+        st.busy_kind = Some(AsyncRpcKind::CheckUpdate);
+        let rpc_gen = st.rpc_generation;
+
+        st.handle_async_rpc_event(AsyncRpcEvent {
+            generation: rpc_gen,
+            kind: AsyncRpcKind::CheckUpdate,
+            result: Ok(RpcResponse::Update(vkey_ipc::UpdateInfo {
+                current_version: UI_VERSION.into(),
+                available_version: Some("9.9.9".into()),
+                release_notes: None,
+                ready_to_apply: false,
+            })),
+        });
+
+        assert_eq!(st.screen, Screen::Unlock);
+        assert!(st.active_session_id.is_none());
+        assert!(st.items.is_empty());
+        assert!(st.selected_detail.is_none());
+        assert!(!list_called.load(Ordering::SeqCst));
+        assert!(
+            st.banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg.contains("会话已变更"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detail_load_failure_during_reload_propagates_fail_closed_on_vault_and_settings() {
+        // 1. Vault recovery: Status ok -> ListVault ok -> GetVaultItem returns locked error.
+        let mut st_vault = sample_state(Screen::Vault);
+        let summaries = st_vault.items.clone();
+        let srv_lock = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(42),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            )),
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: summaries.clone(),
+            },
+            RpcRequest::GetVaultItemForSession { .. } => RpcResponse::Error {
+                message: "Vault 已锁定，请先解锁".into(),
+            },
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st_vault.ctl_pipe = Some(srv_lock.sock_path.clone());
+        st_vault.ipc_token_path = srv_lock.token_path.clone();
+        st_vault.active_session_id = Some(42);
+        st_vault.vault_view_cleared_for_update = true;
+        st_vault.items.clear();
+        st_vault.selected_detail = None;
+        st_vault.busy_label = Some("正在下载并验签更新…");
+        st_vault.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let gen_v = st_vault.update_rpc_generation;
+
+        st_vault.handle_async_rpc_event(AsyncRpcEvent {
+            generation: gen_v,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Error {
+                message: "验签失败".into(),
+            }),
+        });
+        assert_eq!(st_vault.screen, Screen::Unlock);
+        assert!(st_vault.active_session_id.is_none());
+        assert!(st_vault.items.is_empty());
+        assert_eq!(
+            st_vault.banner,
+            Some((true, "Vault 已锁定，请先解锁".into()))
+        );
+
+        // 2. Settings return_from_settings: Status ok -> ListVault ok -> GetVaultItem transport error.
+        let mut st_set = sample_state(Screen::Settings);
+        let summaries2 = st_set.items.clone();
+        let srv_eof = MockCtlServer::start(2, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(42),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            )),
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: summaries2.clone(),
+            },
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st_set.ctl_pipe = Some(srv_eof.sock_path.clone());
+        st_set.ipc_token_path = srv_eof.token_path.clone();
+        st_set.active_session_id = Some(42);
+        st_set.vault_view_cleared_for_update = true;
+        st_set.items.clear();
+        st_set.selected_detail = None;
+
+        st_set.return_from_settings();
+        assert_eq!(st_set.screen, Screen::Unlock);
+        assert!(st_set.active_session_id.is_none());
+        assert!(st_set.items.is_empty());
+        assert!(st_set.banner.as_ref().is_some_and(|(is_err, _)| *is_err));
+
+        // 3. Vault recovery: GetVaultItemForSession returns unexpected RpcResponse::Ok ->
+        //    must fail closed to Unlock (not silently treat detail load as succeeded).
+        let mut st_unexp = sample_state(Screen::Vault);
+        let summaries3 = st_unexp.items.clone();
+        let srv_unexp = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(42),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            )),
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: summaries3.clone(),
+            },
+            RpcRequest::GetVaultItemForSession { .. } => RpcResponse::Ok {
+                message: "unexpected ok".into(),
+            },
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st_unexp.ctl_pipe = Some(srv_unexp.sock_path.clone());
+        st_unexp.ipc_token_path = srv_unexp.token_path.clone();
+        st_unexp.active_session_id = Some(42);
+        st_unexp.vault_view_cleared_for_update = true;
+        st_unexp.items.clear();
+        st_unexp.selected_detail = None;
+        st_unexp.busy_label = Some("正在下载并验签更新…");
+        st_unexp.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let gen_u = st_unexp.update_rpc_generation;
+
+        st_unexp.handle_async_rpc_event(AsyncRpcEvent {
+            generation: gen_u,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Error {
+                message: "验签失败".into(),
+            }),
+        });
+        assert_eq!(st_unexp.screen, Screen::Unlock);
+        assert!(st_unexp.active_session_id.is_none());
+        assert!(st_unexp.items.is_empty());
+        assert!(
+            st_unexp
+                .banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg.contains("非预期"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_failed_apply_update_return_to_vault_verifies_session_and_reloads() {
+        let mut st = sample_state(Screen::Settings);
+        let original_item = st.selected_detail.clone().unwrap();
+        let original_summaries = st.items.clone();
+        let srv = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(42),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            )),
+            RpcRequest::ListVaultForSession {
+                expected_session_id,
+            } => {
+                assert_eq!(expected_session_id, 42);
+                RpcResponse::Vault {
+                    folders: vec![],
+                    items: original_summaries.clone(),
+                }
+            }
+            RpcRequest::GetVaultItemForSession {
+                expected_session_id,
+                ..
+            } => {
+                assert_eq!(expected_session_id, 42);
+                RpcResponse::VaultItem(original_item.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st.ctl_pipe = Some(srv.sock_path.clone());
+        st.ipc_token_path = srv.token_path.clone();
+        st.active_session_id = Some(42);
+        st.status = Some(make_test_daemon_status(
+            true,
+            Some(42),
+            UI_VERSION,
+            Some("9.9.9"),
+            true,
+        ));
+        st.vault_view_cleared_for_update = true;
+        st.items.clear();
+        st.selected_detail = None;
+
+        st.return_from_settings();
+        assert_eq!(st.screen, Screen::Vault);
+        assert!(!st.vault_view_cleared_for_update);
+        assert_eq!(st.items.len(), 2);
+    }
+
+    #[test]
+    fn update_handoff_timeout_and_unexpected_response_never_leave_empty_vault() {
+        // 1. 5s timeout via watchdog tick wipes vault view to Unlock instead of empty Vault.
+        let mut st = sample_state(Screen::Vault);
+        st.active_session_id = Some(42);
+        st.vault_view_cleared_for_update = true;
+        st.items.clear();
+        st.update_handoff_confirming = Some(UpdateHandoffConfirm {
+            started_at: Instant::now() - Duration::from_secs(6),
+            min_bg_generation: 1,
+            pre_daemon_version: UI_VERSION.into(),
+            expected_version: Some("9.9.9".into()),
+            original_error: "无法连接 vkey-daemon: broken pipe".into(),
+        });
+        assert!(poll_session_watchdog_at(&mut st, 1_700_000_000));
+        assert!(st.update_handoff_confirming.is_none());
+        assert_eq!(st.screen, Screen::Unlock);
+        assert!(st.active_session_id.is_none());
+        assert!(!st.vault_view_cleared_for_update);
+        assert!(st.status.is_none());
+        assert_eq!(
+            st.banner,
+            Some((true, "无法连接 vkey-daemon: broken pipe".into()))
+        );
+
+        // 2. 5s timeout via BackgroundStatus Err also wipes vault view to Unlock.
+        let mut st2 = sample_state(Screen::Vault);
+        st2.active_session_id = Some(42);
+        st2.vault_view_cleared_for_update = true;
+        st2.items.clear();
+        st2.update_handoff_confirming = Some(UpdateHandoffConfirm {
+            started_at: Instant::now() - Duration::from_secs(6),
+            min_bg_generation: 1,
+            pre_daemon_version: UI_VERSION.into(),
+            expected_version: Some("9.9.9".into()),
+            original_error: "无法连接 vkey-daemon: timeout".into(),
+        });
+        st2.handle_async_rpc_event(AsyncRpcEvent {
+            generation: 2,
+            kind: AsyncRpcKind::BackgroundStatus,
+            result: Err("connect refused".into()),
+        });
+        assert_eq!(st2.screen, Screen::Unlock);
+        assert!(st2.active_session_id.is_none());
+        assert!(!st2.vault_view_cleared_for_update);
+        assert!(st2.status.is_none());
+        assert_eq!(
+            st2.banner,
+            Some((true, "无法连接 vkey-daemon: timeout".into()))
+        );
+
+        // 3. Late non-upgraded BackgroundStatus arriving after >= 5s must also hit unified timeout.
+        let mut st_late = sample_state(Screen::Vault);
+        st_late.active_session_id = Some(42);
+        st_late.vault_view_cleared_for_update = true;
+        st_late.items.clear();
+        st_late.update_handoff_confirming = Some(UpdateHandoffConfirm {
+            started_at: Instant::now() - Duration::from_secs(6),
+            min_bg_generation: 1,
+            pre_daemon_version: UI_VERSION.into(),
+            expected_version: Some("9.9.9".into()),
+            original_error: "无法连接 vkey-daemon: late".into(),
+        });
+        st_late.handle_async_rpc_event(AsyncRpcEvent {
+            generation: 2,
+            kind: AsyncRpcKind::BackgroundStatus,
+            result: Ok(RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(42),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            ))),
+        });
+        assert!(st_late.update_handoff_confirming.is_none());
+        assert_eq!(st_late.screen, Screen::Unlock);
+        assert!(st_late.active_session_id.is_none());
+        assert!(st_late.status.is_none());
+        assert_eq!(
+            st_late.banner,
+            Some((true, "无法连接 vkey-daemon: late".into()))
+        );
+
+        // 4. Stale generation (generation <= min_bg_generation) arriving after >= 5s must also hit
+        //    the unified timeout exit instead of spawning another poll forever.
+        let mut st_stale = sample_state(Screen::Vault);
+        st_stale.active_session_id = Some(42);
+        st_stale.vault_view_cleared_for_update = true;
+        st_stale.pending_update_versions = Some((UI_VERSION.into(), Some("9.9.9".into())));
+        st_stale.items.clear();
+        st_stale.update_handoff_confirming = Some(UpdateHandoffConfirm {
+            started_at: Instant::now() - Duration::from_secs(6),
+            min_bg_generation: 10,
+            pre_daemon_version: UI_VERSION.into(),
+            expected_version: Some("9.9.9".into()),
+            original_error: "无法连接 vkey-daemon: stale-timeout".into(),
+        });
+        st_stale.handle_async_rpc_event(AsyncRpcEvent {
+            generation: 10,
+            kind: AsyncRpcKind::BackgroundStatus,
+            result: Ok(RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(42),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            ))),
+        });
+        assert!(st_stale.update_handoff_confirming.is_none());
+        assert!(st_stale.pending_update_versions.is_none());
+        assert_eq!(st_stale.screen, Screen::Unlock);
+        assert!(st_stale.active_session_id.is_none());
+        assert!(st_stale.status.is_none());
+        assert_eq!(
+            st_stale.banner,
+            Some((true, "无法连接 vkey-daemon: stale-timeout".into()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_update_unexpected_response_cleans_up_and_recovers_safely() {
+        let mut st3 = sample_state(Screen::Vault);
+        let original_item = st3.selected_detail.clone().unwrap();
+        let original_summaries = st3.items.clone();
+        let srv = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => RpcResponse::Status(make_test_daemon_status(
+                true,
+                Some(42),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            )),
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: original_summaries.clone(),
+            },
+            RpcRequest::GetVaultItemForSession { .. } => RpcResponse::VaultItem(original_item.clone()),
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st3.ctl_pipe = Some(srv.sock_path.clone());
+        st3.ipc_token_path = srv.token_path.clone();
+        st3.active_session_id = Some(42);
+        st3.status = Some(make_test_daemon_status(
+            true,
+            Some(42),
+            UI_VERSION,
+            Some("9.9.9"),
+            true,
+        ));
+        st3.vault_view_cleared_for_update = true;
+        st3.pending_update_versions = Some((UI_VERSION.into(), Some("9.9.9".into())));
+        st3.items.clear();
+        st3.selected_detail = None;
+        st3.busy_label = Some("正在下载并验签更新…");
+        st3.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        let gen3 = st3.update_rpc_generation;
+
+        st3.handle_async_rpc_event(AsyncRpcEvent {
+            generation: gen3,
+            kind: AsyncRpcKind::ApplyUpdate,
+            result: Ok(RpcResponse::Settings(VkeyConfig::default())),
+        });
+        assert!(st3.pending_update_versions.is_none());
+        assert_eq!(st3.screen, Screen::Vault);
+        assert!(!st3.vault_view_cleared_for_update);
+        assert_eq!(st3.items.len(), 2);
+        assert!(
+            st3.banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg.contains("非预期"))
+        );
+    }
+
+    #[test]
+    fn toolbar_update_state_matrix_handoff_locks_and_extreme_layout_light_dark() {
+        let env_light = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let env_dark = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+
+        // 0. Dynamic accessibility labels & descriptors across all 6 states.
+        let mut desc_st = sample_state(Screen::Vault);
+        desc_st.status = Some(make_test_daemon_status(true, Some(1), UI_VERSION, None, false));
+        assert_eq!(desc_st.toolbar_update_descriptor().0, "检查更新");
+        desc_st.busy_kind = Some(AsyncRpcKind::CheckUpdate);
+        desc_st.busy_label = Some("正在检查更新…");
+        assert_eq!(desc_st.toolbar_update_descriptor().0, "正在检查更新");
+        assert!(desc_st.toolbar_update_descriptor().3);
+        desc_st.busy_kind = None;
+        desc_st.busy_label = None;
+        desc_st.status = Some(make_test_daemon_status(
+            true,
+            Some(1),
+            UI_VERSION,
+            Some("9.9.9-beta.1"),
+            false,
+        ));
+        assert_eq!(
+            desc_st.toolbar_update_descriptor().0,
+            "应用更新，版本 v9.9.9-beta.1"
+        );
+        desc_st.status = Some(make_test_daemon_status(true, Some(1), UI_VERSION, None, true));
+        assert_eq!(desc_st.toolbar_update_descriptor().0, "立即应用更新");
+        desc_st.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+        desc_st.busy_label = Some("正在下载并验签更新…");
+        assert_eq!(desc_st.toolbar_update_descriptor().0, "正在下载并应用更新");
+        desc_st.pending_quit = true;
+        assert_eq!(desc_st.toolbar_update_descriptor().0, "正在重启以完成更新");
+
+        // 1. Settings toolbar click: idle -> CheckUpdate; available (ready_to_apply=false) -> ApplyUpdate;
+        //    ready_to_apply=true without version -> ApplyUpdate; disconnected -> disabled.
+        let mut s_idle = sample_state(Screen::Settings);
+        s_idle.status = Some(make_test_daemon_status(true, Some(1), UI_VERSION, None, false));
+        let mut rt = Runtime::new(s_idle, view, (900.0, 580.0), env_light);
+        rt.frame(0.0);
+        rt.click("set-update");
+        assert_eq!(rt.state.busy_kind, Some(AsyncRpcKind::CheckUpdate));
+        // While checking, clicking set-sync must be ignored.
+        rt.frame(0.0);
+        rt.click("set-sync");
+        assert_eq!(rt.state.busy_kind, Some(AsyncRpcKind::CheckUpdate));
+
+        let mut s_avail_not_ready = sample_state(Screen::Settings);
+        s_avail_not_ready.status = Some(make_test_daemon_status(
+            true,
+            Some(1),
+            UI_VERSION,
+            Some("9.9.9"),
+            false,
+        ));
+        let mut rt2 = Runtime::new(s_avail_not_ready, view, (900.0, 580.0), env_light);
+        rt2.frame(0.0);
+        rt2.click("set-update");
+        assert_eq!(rt2.state.busy_kind, Some(AsyncRpcKind::ApplyUpdate));
+
+        let mut s_ready_no_ver = sample_state(Screen::Settings);
+        s_ready_no_ver.status = Some(make_test_daemon_status(true, Some(1), UI_VERSION, None, true));
+        let mut rt3 = Runtime::new(s_ready_no_ver, view, (900.0, 580.0), env_light);
+        rt3.frame(0.0);
+        rt3.click("set-update");
+        assert_eq!(rt3.state.busy_kind, Some(AsyncRpcKind::ApplyUpdate));
+
+        let s_disc = sample_state(Screen::Settings);
+        let mut rt4 = Runtime::new(s_disc, view, (900.0, 580.0), env_light);
+        rt4.frame(0.0);
+        rt4.click("set-update");
+        assert!(rt4.state.busy_kind.is_none());
+
+        // 2. All 3 handoff phases (ApplyUpdate, update_handoff_confirming, pending_quit) block
+        //    Vault & Settings toolbar buttons, search clear, and shortcuts.
+        for phase in 0..3 {
+            let mut v_handoff = sample_state(Screen::Vault);
+            v_handoff.status = Some(make_test_daemon_status(
+                true,
+                Some(1),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            ));
+            v_handoff.search_input = single_line_edit("github", false);
+            match phase {
+                0 => {
+                    v_handoff.busy_label = Some("正在下载并验签更新…");
+                    v_handoff.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+                }
+                1 => {
+                    v_handoff.update_handoff_confirming = Some(UpdateHandoffConfirm {
+                        started_at: Instant::now(),
+                        min_bg_generation: 0,
+                        pre_daemon_version: UI_VERSION.into(),
+                        expected_version: Some("9.9.9".into()),
+                        original_error: "pipe closed".into(),
+                    });
+                }
+                _ => {
+                    v_handoff.pending_quit = true;
+                }
+            }
+            let mut rt_vh = Runtime::new(v_handoff, view, (900.0, 580.0), env_light);
+            rt_vh.frame(0.0);
+            let before_v = (
+                rt_vh.state.update_rpc_generation,
+                rt_vh.state.rpc_generation,
+                rt_vh.state.busy_kind,
+                rt_vh.state.pending_quit,
+                rt_vh.state.update_handoff_confirming.is_some(),
+            );
+            rt_vh.click("hdr-update");
+            assert_eq!(
+                (
+                    rt_vh.state.update_rpc_generation,
+                    rt_vh.state.rpc_generation,
+                    rt_vh.state.busy_kind,
+                    rt_vh.state.pending_quit,
+                    rt_vh.state.update_handoff_confirming.is_some(),
+                ),
+                before_v
+            );
+            rt_vh.click("vault-search-clear");
+            assert_eq!(rt_vh.state.search_input.text, "github");
+            rt_vh.click("hdr-settings");
+            assert_eq!(rt_vh.state.screen, Screen::Vault);
+            rt_vh.click("hdr-lock");
+            assert_eq!(rt_vh.state.screen, Screen::Vault);
+            rt_vh.click("hdr-sync");
+            assert_ne!(rt_vh.state.busy_kind, Some(AsyncRpcKind::Sync));
+            let mut tx = Tx::default();
+            assert!(handle_global_key(
+                &mut rt_vh.state,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: rune::Mods::default(),
+                },
+                &mut tx
+            ));
+            assert_eq!(rt_vh.state.search_input.text, "github");
+            assert!(handle_global_key(
+                &mut rt_vh.state,
+                &KeyEvent {
+                    key: Key::Command('k'),
+                    mods: rune::Mods::default(),
+                },
+                &mut tx
+            ));
+
+            let mut s_handoff = sample_state(Screen::Settings);
+            s_handoff.status = Some(make_test_daemon_status(
+                true,
+                Some(1),
+                UI_VERSION,
+                Some("9.9.9"),
+                true,
+            ));
+            match phase {
+                0 => {
+                    s_handoff.busy_label = Some("正在下载并验签更新…");
+                    s_handoff.busy_kind = Some(AsyncRpcKind::ApplyUpdate);
+                }
+                1 => {
+                    s_handoff.update_handoff_confirming = Some(UpdateHandoffConfirm {
+                        started_at: Instant::now(),
+                        min_bg_generation: 0,
+                        pre_daemon_version: UI_VERSION.into(),
+                        expected_version: Some("9.9.9".into()),
+                        original_error: "pipe closed".into(),
+                    });
+                }
+                _ => {
+                    s_handoff.pending_quit = true;
+                }
+            }
+            let mut rt_sh = Runtime::new(s_handoff, view, (900.0, 580.0), env_light);
+            rt_sh.frame(0.0);
+            let before_s = (
+                rt_sh.state.update_rpc_generation,
+                rt_sh.state.rpc_generation,
+                rt_sh.state.busy_kind,
+                rt_sh.state.pending_quit,
+                rt_sh.state.update_handoff_confirming.is_some(),
+            );
+            rt_sh.click("set-update");
+            assert_eq!(
+                (
+                    rt_sh.state.update_rpc_generation,
+                    rt_sh.state.rpc_generation,
+                    rt_sh.state.busy_kind,
+                    rt_sh.state.pending_quit,
+                    rt_sh.state.update_handoff_confirming.is_some(),
+                ),
+                before_s
+            );
+            rt_sh.click("btn-back-vault");
+            assert_eq!(rt_sh.state.screen, Screen::Settings);
+            rt_sh.click("set-lock");
+            assert_eq!(rt_sh.state.screen, Screen::Settings);
+            rt_sh.click("set-sync");
+            assert_ne!(rt_sh.state.busy_kind, Some(AsyncRpcKind::Sync));
+            assert!(handle_global_key(
+                &mut rt_sh.state,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: rune::Mods::default(),
+                },
+                &mut tx
+            ));
+            assert_eq!(rt_sh.state.screen, Screen::Settings);
+        }
+
+        // 3. Extreme length sync label + extreme version + real version mismatch banner + release notes at 900x580 in Light & Dark.
+        let extreme_ver = "9.9.9-beta.20261231.build.1234567890abcdef";
+        let mut extreme_status = make_test_daemon_status(
+            true,
+            Some(1),
+            "8.8.8-rc.999999999",
+            Some(extreme_ver),
+            true,
+        );
+        extreme_status.last_sync_at = Some(1);
+
+        for env in [env_light, env_dark] {
+            let mut vst = sample_state(Screen::Vault);
+            vst.apply_daemon_status(extreme_status.clone());
+            assert!(vst.daemon_version_mismatch.is_some());
+            let mut vrt = Runtime::new(vst, view, (900.0, 580.0), env);
+            vrt.frame(0.0);
+            assert!(vrt.find("vault-version-mismatch").is_some());
+            let vrects = [
+                vrt.presented("vault-search-input").unwrap().0,
+                vrt.presented("sync-status-pill").unwrap().0,
+                vrt.presented("hdr-update").unwrap().0,
+                vrt.presented("hdr-sync").unwrap().0,
+                vrt.presented("hdr-lock").unwrap().0,
+                vrt.presented("hdr-settings").unwrap().0,
+            ];
+            for [x, y, w, h] in vrects {
+                assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0);
+                assert!(x + w <= 900.0 && y + h <= 100.0);
+            }
+            assert!(vrects[0][2] >= 120.0);
+            assert!(vrects[2][2] >= 60.0 && vrects[2][2] <= 140.5);
+            for pair in vrects.windows(2) {
+                assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5);
+            }
+
+            let mut sst = sample_state(Screen::Settings);
+            sst.apply_daemon_status(extreme_status.clone());
+            assert!(sst.daemon_version_mismatch.is_some());
+            let mut srt = Runtime::new(sst, view, (900.0, 580.0), env);
+            srt.frame(0.0);
+            assert!(srt.find("settings-version-mismatch").is_some());
+            let srects = [
+                srt.presented("btn-back-vault").unwrap().0,
+                srt.presented("sync-status-pill").unwrap().0,
+                srt.presented("set-update").unwrap().0,
+                srt.presented("set-sync").unwrap().0,
+                srt.presented("set-lock").unwrap().0,
+            ];
+            for [x, y, w, h] in srects {
+                assert!(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0);
+                assert!(x + w <= 900.0 && y + h <= 100.0);
+            }
+            assert!(srects[2][2] >= 60.0 && srects[2][2] <= 140.5);
+            for pair in srects.windows(2) {
+                assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5);
+            }
+            let badge_rect = srt.presented("update-available-badge").unwrap().0;
+            assert!(badge_rect[2] <= 280.5 && badge_rect[0] + badge_rect[2] <= 900.0);
+            assert!(srt.find("sw-auto-update").is_some());
+            assert!(srt.find("update-release-notes").is_some());
+            assert!(srt.find("btn-check-update").is_none());
+            assert!(srt.find("btn-apply-update").is_none());
+        }
     }
 
     #[test]

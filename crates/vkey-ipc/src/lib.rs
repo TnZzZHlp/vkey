@@ -208,9 +208,18 @@ pub enum RpcRequest {
     ListKeys,
     /// Returns non-secret folder & item metadata summaries (no bulk plaintext secret export).
     ListVault,
+    /// Session-bound variant of `ListVault` that atomically verifies `expected_session_id`.
+    ListVaultForSession {
+        expected_session_id: u64,
+    },
     /// Fetches the single selected item's detail on demand while the vault is unlocked.
     GetVaultItem {
         id: String,
+    },
+    /// Session-bound variant of `GetVaultItem` that atomically verifies `expected_session_id`.
+    GetVaultItemForSession {
+        id: String,
+        expected_session_id: u64,
     },
     ClearCache,
     Logout,
@@ -518,5 +527,46 @@ mod tests {
         assert_eq!(status.last_sync_at, None);
         assert!(!status.last_sync_failed);
         assert_eq!(status.sync_revision, 0);
+    }
+
+    #[test]
+    fn rpc_request_vault_variants_preserve_legacy_wire_format_and_support_session_bound() {
+        let legacy_list: RpcRequest = serde_json::from_str(r#"{"method":"list_vault"}"#).unwrap();
+        assert!(matches!(legacy_list, RpcRequest::ListVault));
+        assert_eq!(
+            serde_json::to_string(&RpcRequest::ListVault).unwrap(),
+            r#"{"method":"list_vault"}"#
+        );
+
+        let legacy_get: RpcRequest =
+            serde_json::from_str(r#"{"method":"get_vault_item","params":{"id":"item-1"}}"#)
+                .unwrap();
+        assert!(matches!(legacy_get, RpcRequest::GetVaultItem { ref id } if id == "item-1"));
+
+        let session_list_json = serde_json::to_string(&RpcRequest::ListVaultForSession {
+            expected_session_id: 42,
+        })
+        .unwrap();
+        let session_list: RpcRequest = serde_json::from_str(&session_list_json).unwrap();
+        assert!(matches!(
+            session_list,
+            RpcRequest::ListVaultForSession {
+                expected_session_id: 42
+            }
+        ));
+
+        let session_get_json = serde_json::to_string(&RpcRequest::GetVaultItemForSession {
+            id: "item-1".into(),
+            expected_session_id: 42,
+        })
+        .unwrap();
+        let session_get: RpcRequest = serde_json::from_str(&session_get_json).unwrap();
+        assert!(matches!(
+            session_get,
+            RpcRequest::GetVaultItemForSession {
+                ref id,
+                expected_session_id: 42
+            } if id == "item-1"
+        ));
     }
 }

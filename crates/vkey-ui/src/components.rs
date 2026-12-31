@@ -73,14 +73,51 @@ pub fn sync_status_pill(p: &Palette, label: String, dot_color: Color) -> El {
         )
 }
 
-pub fn icon_btn<S: 'static>(
+pub fn toolbar_update_btn<S: 'static>(
     key: &'static str,
-    label: &'static str,
-    ic_ref: &'static Icon,
+    a11y_label: String,
+    label: String,
+    highlight: bool,
+    disabled: bool,
     p: &Palette,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    icon_btn_opt(key, label, ic_ref, false, p, on_press)
+    let (bg, hover_bg, fg, icon_fg) = if highlight {
+        (p.primary, p.primary_hover, p.on_primary, p.on_primary)
+    } else {
+        (
+            p.surface_container_lowest,
+            p.hover_surface,
+            p.on_surface,
+            p.on_surface_variant,
+        )
+    };
+    let mut r = row()
+        .key(key)
+        .label(a11y_label)
+        .max_w(140.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(GUTTER_XS)
+        .center_y()
+        .radius(R_DEFAULT)
+        .fill(bg)
+        .motion(motion::SNAPPY)
+        .child(ic(&icons::DOWNLOAD, 15.0, icon_fg))
+        .child(text(label).min_w(0.0).truncate().font(LABEL_SM).color(fg));
+    if !highlight {
+        r = r.border(1.0, p.outline_variant);
+    }
+    if disabled {
+        r = r.opacity(0.5);
+    } else {
+        r = r
+            .hover_fill(hover_bg)
+            .press_scale(0.97)
+            .focusable(true)
+            .on_press(on_press);
+    }
+    r
 }
 
 pub fn icon_btn_opt<S: 'static>(

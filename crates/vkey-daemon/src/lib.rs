@@ -1682,12 +1682,61 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
             }
         }
 
+        RpcRequest::ListVaultForSession {
+            expected_session_id,
+        } => {
+            let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+            if !vault.is_unlocked() {
+                return RpcResponse::Error {
+                    message: "Vault 已锁定，请先解锁".into(),
+                };
+            }
+            if vault.session_id() != Some(expected_session_id) {
+                return RpcResponse::Error {
+                    message: "后台保险库会话已变更，请重新解锁".into(),
+                };
+            }
+            RpcResponse::Vault {
+                folders: vault.folders().to_vec(),
+                items: vault.items().iter().map(VaultItem::summary).collect(),
+            }
+        }
+
         RpcRequest::GetVaultItem { id } => {
             let found = {
                 let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
                 if !vault.is_unlocked() {
                     return RpcResponse::Error {
                         message: "Vault 已锁定，请先解锁".into(),
+                    };
+                }
+                vault.items().iter().find(|i| i.id == id).cloned()
+            };
+            match found {
+                Some(item) => {
+                    shared.touch_activity();
+                    RpcResponse::VaultItem(item)
+                }
+                None => RpcResponse::Error {
+                    message: "未找到指定的凭据条目".into(),
+                },
+            }
+        }
+
+        RpcRequest::GetVaultItemForSession {
+            id,
+            expected_session_id,
+        } => {
+            let found = {
+                let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                if !vault.is_unlocked() {
+                    return RpcResponse::Error {
+                        message: "Vault 已锁定，请先解锁".into(),
+                    };
+                }
+                if vault.session_id() != Some(expected_session_id) {
+                    return RpcResponse::Error {
+                        message: "后台保险库会话已变更，请重新解锁".into(),
                     };
                 }
                 vault.items().iter().find(|i| i.id == id).cloned()
@@ -3257,6 +3306,112 @@ mod tests {
             .unwrap();
         assert!(shared.shutdown_signaled.load(Ordering::SeqCst));
         drop(client);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_vault_and_get_vault_item_enforce_expected_session_id() {
+        let dir = test_temp_dir("session-id-enforcement");
+        let shared = make_test_shared(&dir);
+        let item = VaultItem {
+            id: "item-1".into(),
+            kind: vkey_core::VaultItemKind::Login,
+            name: "Example".into(),
+            folder_id: None,
+            favorite: false,
+            revision_date: None,
+            notes: None,
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            totp_secret: None,
+            uris: vec![],
+            cardholder_name: None,
+            card_brand: None,
+            card_number: None,
+            card_exp_month: None,
+            card_exp_year: None,
+            card_code: None,
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: None,
+            ssh_fingerprint: None,
+            ssh_public_key: None,
+        };
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                99,
+                "https://vault.bitwarden.com".into(),
+                "alice@studio.dev".into(),
+                UserSymmetricKey::from_bytes(&[1u8; 64]).unwrap(),
+                Zeroizing::new("access".into()),
+                None,
+                vec![],
+                vec![item],
+                vec![],
+            );
+        }
+
+        // Mismatched expected_session_id (42 != 99) must be rejected atomically inside the vault lock.
+        let list_err = handle_rpc(
+            shared.clone(),
+            RpcRequest::ListVaultForSession {
+                expected_session_id: 42,
+            },
+        )
+        .await;
+        assert!(matches!(
+            list_err,
+            RpcResponse::Error { ref message } if message.contains("会话已变更")
+        ));
+
+        let item_err = handle_rpc(
+            shared.clone(),
+            RpcRequest::GetVaultItemForSession {
+                id: "item-1".into(),
+                expected_session_id: 42,
+            },
+        )
+        .await;
+        assert!(matches!(
+            item_err,
+            RpcResponse::Error { ref message } if message.contains("会话已变更")
+        ));
+
+        // Matching expected_session_id (99 == 99) succeeds.
+        let list_ok = handle_rpc(
+            shared.clone(),
+            RpcRequest::ListVaultForSession {
+                expected_session_id: 99,
+            },
+        )
+        .await;
+        assert!(matches!(list_ok, RpcResponse::Vault { ref items, .. } if items.len() == 1));
+
+        let item_ok = handle_rpc(
+            shared.clone(),
+            RpcRequest::GetVaultItemForSession {
+                id: "item-1".into(),
+                expected_session_id: 99,
+            },
+        )
+        .await;
+        assert!(matches!(item_ok, RpcResponse::VaultItem(ref it) if it.id == "item-1"));
+
+        // Legacy ListVault / GetVaultItem remain backward compatible.
+        let legacy_list = handle_rpc(shared.clone(), RpcRequest::ListVault).await;
+        assert!(matches!(legacy_list, RpcResponse::Vault { ref items, .. } if items.len() == 1));
+        let legacy_item = handle_rpc(
+            shared.clone(),
+            RpcRequest::GetVaultItem {
+                id: "item-1".into(),
+            },
+        )
+        .await;
+        assert!(matches!(legacy_item, RpcResponse::VaultItem(ref it) if it.id == "item-1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
