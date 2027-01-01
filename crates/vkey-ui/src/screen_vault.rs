@@ -1552,26 +1552,45 @@ fn view_inspector(s: &UiState, item: &VaultItem, inspector_w: f32, p: &Palette) 
                         CopyBtnStyle::Primary,
                         p,
                     ));
-                cred_card = cred_card.child(
+                let pw_value = text(pw_display)
+                    .wrap_anywhere()
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .font(MONO_MD)
+                    .color(p.on_surface);
+                let pw_row = if compact {
+                    col()
+                        .key(format!("login-pw-row-{}", item.id))
+                        .w_full()
+                        .padding(GUTTER_MD)
+                        .gap(GUTTER_XS)
+                        .child(pw_label)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .gap(GUTTER_SM)
+                                .child(pw_value)
+                                .child(pw_actions),
+                        )
+                } else {
                     detail_row_custom(
                         pw_label,
-                        text(pw_display)
-                            .wrap_anywhere()
-                            .w_full()
-                            .font(MONO_MD)
-                            .color(p.on_surface),
+                        pw_value.w_full(),
                         Some(pw_actions),
                         p,
                     )
-                    .key(format!("login-pw-row-{}", item.id)),
-                );
+                    .key(format!("login-pw-row-{}", item.id))
+                };
+                cred_card = cred_card.child(pw_row);
                 has_row = true;
             }
             if has_row {
                 body = body.child(cred_card);
             }
 
-            // Live TOTP Card (Stitch horizontal layout with green secondary copy icon)
+            // Live TOTP Card (horizontal on wide inspector; two-row on compact inspector so copy button never overflows)
             if let Some(secret) = &item.totp_secret
                 && let Some((code, rem)) = compute_totp_now(secret)
             {
@@ -1583,51 +1602,93 @@ fn view_inspector(s: &UiState, item: &VaultItem, inspector_w: f32, p: &Palette) 
                     CopyBtnStyle::SecondaryGreenIcon,
                     p,
                 );
-                let totp_card = row()
-                    .key("inspector-totp-card")
-                    .w_full()
-                    .padding(GUTTER_MD)
-                    .justify_between()
+                let totp_countdown = row()
+                    .gap(GUTTER_XS)
                     .center_y()
-                    .gap(GUTTER_MD)
-                    .radius(R_LG)
-                    .fill(p.surface_container_lowest)
-                    .border(1.0, p.outline_variant)
+                    .child(status_dot(if rem <= 5 {
+                        p.warning
+                    } else {
+                        p.secondary
+                    }))
                     .child(
-                        col()
-                            .gap(GUTTER_XS)
-                            .child(
-                                row()
-                                    .gap(GUTTER_SM)
-                                    .center_y()
-                                    .child(
-                                        text("动态口令 (TOTP)")
-                                            .font(LABEL_SM)
-                                            .color(p.on_surface_variant),
-                                    )
-                                    .child(
-                                        row()
-                                            .gap(GUTTER_XS)
-                                            .center_y()
-                                            .child(status_dot(if rem <= 5 {
-                                                p.warning
-                                            } else {
-                                                p.secondary
-                                            }))
-                                            .child(
-                                                text(format!("{rem}s 后刷新"))
-                                                    .font(MONO_SM)
-                                                    .color(if rem <= 5 {
-                                                        p.warning
-                                                    } else {
-                                                        p.secondary
-                                                    }),
-                                            ),
-                                    ),
-                            )
-                            .child(text(code).font(MONO_LG).color(p.primary)),
-                    )
-                    .child(copy_totp_btn);
+                        text(format!("{rem}s 后刷新"))
+                            .font(MONO_SM)
+                            .color(if rem <= 5 {
+                                p.warning
+                            } else {
+                                p.secondary
+                            }),
+                    );
+                let totp_card = if compact {
+                    col()
+                        .key("inspector-totp-card")
+                        .w_full()
+                        .padding(GUTTER_MD)
+                        .gap(GUTTER_SM)
+                        .radius(R_LG)
+                        .fill(p.surface_container_lowest)
+                        .border(1.0, p.outline_variant)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .gap(GUTTER_SM)
+                                .child(
+                                    text("动态口令 (TOTP)")
+                                        .min_w(0.0)
+                                        .truncate()
+                                        .font(LABEL_SM)
+                                        .color(p.on_surface_variant),
+                                )
+                                .child(totp_countdown),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .gap(GUTTER_SM)
+                                .child(
+                                    text(code)
+                                        .min_w(0.0)
+                                        .grow(1.0)
+                                        .font(MONO_LG)
+                                        .color(p.primary),
+                                )
+                                .child(copy_totp_btn),
+                        )
+                } else {
+                    row()
+                        .key("inspector-totp-card")
+                        .w_full()
+                        .padding(GUTTER_MD)
+                        .justify_between()
+                        .center_y()
+                        .gap(GUTTER_MD)
+                        .radius(R_LG)
+                        .fill(p.surface_container_lowest)
+                        .border(1.0, p.outline_variant)
+                        .child(
+                            col()
+                                .min_w(0.0)
+                                .grow(1.0)
+                                .gap(GUTTER_XS)
+                                .child(
+                                    row()
+                                        .gap(GUTTER_SM)
+                                        .center_y()
+                                        .child(
+                                            text("动态口令 (TOTP)")
+                                                .font(LABEL_SM)
+                                                .color(p.on_surface_variant),
+                                        )
+                                        .child(totp_countdown),
+                                )
+                                .child(text(code).font(MONO_LG).color(p.primary)),
+                        )
+                        .child(copy_totp_btn)
+                };
                 body = body.child(totp_card);
             }
 

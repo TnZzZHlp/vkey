@@ -6872,4 +6872,89 @@ mod tests {
             Some("Still Editing")
         );
     }
+
+    #[test]
+    fn vault_inspector_totp_and_action_buttons_never_overflow_narrow_inspector() {
+        let env = Env::default();
+        for (label, win_size, sidebar_w, list_w) in [
+            ("900x580 default", (900.0, 580.0), DEFAULT_VAULT_SIDEBAR_WIDTH, DEFAULT_VAULT_LIST_WIDTH),
+            ("900x580 min inspector", (900.0, 580.0), MAX_VAULT_SIDEBAR_WIDTH, MAX_VAULT_LIST_WIDTH),
+            ("1280x800 wide", (1280.0, 800.0), DEFAULT_VAULT_SIDEBAR_WIDTH, DEFAULT_VAULT_LIST_WIDTH),
+        ] {
+            let mut st = sample_state(Screen::Vault);
+            st.sidebar_width = sidebar_w;
+            st.list_width = list_w;
+            st.selected_item_id = Some("login-1".into());
+            st.selected_detail = Some(VaultItem {
+                id: "login-1".into(),
+                kind: VaultItemKind::Login,
+                name: "vercel.com".into(),
+                folder_id: None,
+                favorite: false,
+                revision_date: Some("2026-12-30".into()),
+                notes: Some("YubiKey".into()),
+                username: Some("yaofq666666@gmail.com".into()),
+                password: Some("Correct-Horse-Battery-Staple-2026!".into()),
+                totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
+                uris: vec!["https://vercel.com/account/settings/authentication".into()],
+                password_history: vec![],
+                cardholder_name: None,
+                card_brand: None,
+                card_number: None,
+                card_exp_month: None,
+                card_exp_year: None,
+                card_code: None,
+                identity_full_name: None,
+                identity_email: None,
+                identity_phone: None,
+                identity_company: None,
+                ssh_algorithm: None,
+                ssh_fingerprint: None,
+                ssh_public_key: None,
+            });
+
+            let mut rt = Runtime::new(st, view, win_size, env);
+            rt.frame(0.0);
+
+            let right_col = rt.presented("vault-right-col").expect(label).0;
+            let right_left = right_col[0];
+            let right_edge = right_col[0] + right_col[2];
+            assert!(right_edge <= win_size.0 + 0.5, "{label}: right col exceeds window");
+
+            let totp_card = rt.presented("inspector-totp-card").expect(label).0;
+            let totp_btn = rt.presented("copy-totp-login-1").expect(label).0;
+            assert!(
+                totp_card[0] >= right_left - 0.5 && totp_card[0] + totp_card[2] <= right_edge + 0.5,
+                "{label}: totp_card {totp_card:?} overflows right_col {right_col:?}"
+            );
+            assert!(
+                totp_btn[0] >= totp_card[0] - 0.5
+                    && totp_btn[0] + totp_btn[2] <= totp_card[0] + totp_card[2] + 0.5,
+                "{label}: copy-totp button {totp_btn:?} overflows totp_card {totp_card:?}"
+            );
+
+            let login_card = rt.presented("inspector-login-card").expect(label).0;
+            for key in ["copy-user-login-1", "toggle-detail-pw", "copy-pw-login-1"] {
+                let btn = rt.presented(key).expect(label).0;
+                assert!(
+                    btn[0] >= login_card[0] - 0.5
+                        && btn[0] + btn[2] <= login_card[0] + login_card[2] + 0.5,
+                    "{label}: {key} {btn:?} overflows login_card {login_card:?}"
+                );
+            }
+
+            for key in [
+                "inspector-edit-btn",
+                "inspector-delete-btn",
+                "open-uri-login-1-0",
+                "copy-uri-login-1-0",
+            ] {
+                let btn = rt.presented(key).expect(label).0;
+                assert!(
+                    btn[0] >= right_left - 0.5 && btn[0] + btn[2] <= right_edge + 0.5,
+                    "{label}: {key} {btn:?} overflows right_col {right_col:?}"
+                );
+            }
+        }
+    }
 }
