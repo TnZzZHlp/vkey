@@ -1,6 +1,6 @@
 name = "vkey"
 product-name = "vkey"
-version = "0.3.0"
+version = "0.4.0"
 identifier = "dev.vkey.ssh-agent"
 description = "Lightweight Windows Bitwarden SSH Agent powered by Rust and Rune"
 icons = ["../assets/vkey.ico", "../assets/vkey-icon.png"]
