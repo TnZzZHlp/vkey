@@ -129,12 +129,20 @@ fn copy_button(
         .focusable(true)
         .motion(motion::SNAPPY)
         .on_press(move |st: &mut UiState, tx: &mut Tx| {
-            if !st.verify_active_session() {
+            let Some((expected_id, expected_rev)) = st
+                .selected_detail
+                .as_ref()
+                .map(|d| (d.id.clone(), d.revision_date.clone()))
+            else {
+                return;
+            };
+            if !st.verify_active_session_for_item(&expected_id, expected_rev.as_deref()) {
                 return;
             }
             if let Some(val) = st
                 .selected_detail
                 .as_ref()
+                .filter(|item| item.id == expected_id)
                 .and_then(|item| read_copy_field(item, field))
             {
                 tx.copy((*val).clone());
@@ -166,12 +174,20 @@ fn copy_icon_button(
         .focusable(true)
         .motion(motion::SNAPPY)
         .on_press(move |st: &mut UiState, tx: &mut Tx| {
-            if !st.verify_active_session() {
+            let Some((expected_id, expected_rev)) = st
+                .selected_detail
+                .as_ref()
+                .map(|d| (d.id.clone(), d.revision_date.clone()))
+            else {
+                return;
+            };
+            if !st.verify_active_session_for_item(&expected_id, expected_rev.as_deref()) {
                 return;
             }
             if let Some(val) = st
                 .selected_detail
                 .as_ref()
+                .filter(|item| item.id == expected_id)
                 .and_then(|item| read_copy_field(item, field))
             {
                 tx.copy((*val).clone());
@@ -335,11 +351,23 @@ fn reveal_secret_btn(key: &'static str, shown: bool, p: &Palette) -> El {
         .hover_fill(p.surface_container)
         .press_scale(0.95)
         .focusable(true)
-        .on_press(|st: &mut UiState| {
-            if !st.verify_active_session() {
+        .on_press(move |st: &mut UiState| {
+            if shown {
+                // Explicit hide intent must always hide, never invert a sync-reset flag back to true.
+                st.detail_password_revealed = false;
                 return;
             }
-            st.detail_password_revealed = !st.detail_password_revealed;
+            let Some((expected_id, expected_rev)) = st
+                .selected_detail
+                .as_ref()
+                .map(|d| (d.id.clone(), d.revision_date.clone()))
+            else {
+                return;
+            };
+            if !st.verify_active_session_for_item(&expected_id, expected_rev.as_deref()) {
+                return;
+            }
+            st.detail_password_revealed = true;
         })
         .child(ic(
             if shown { &icons::EYE_OFF } else { &icons::EYE },
@@ -439,12 +467,22 @@ fn view_metadata_footer_and_history(s: &UiState, item: &VaultItem, compact: bool
                 .hover_fill(p.surface_container)
                 .focusable(true)
                 .on_press(move |st: &mut UiState| {
-                    if !st.verify_active_session() {
+                    if shown {
+                        // Explicit hide intent must always hide, never re-reveal after a sync reset.
+                        st.revealed_history_indices.remove(&idx);
                         return;
                     }
-                    if !st.revealed_history_indices.remove(&idx) {
-                        st.revealed_history_indices.insert(idx);
+                    let Some((expected_id, expected_rev)) = st
+                        .selected_detail
+                        .as_ref()
+                        .map(|d| (d.id.clone(), d.revision_date.clone()))
+                    else {
+                        return;
+                    };
+                    if !st.verify_active_session_for_item(&expected_id, expected_rev.as_deref()) {
+                        return;
                     }
+                    st.revealed_history_indices.insert(idx);
                 })
                 .child(ic(
                     if shown { &icons::EYE_OFF } else { &icons::EYE },
@@ -578,7 +616,7 @@ fn view_inspector_editing(
             .hover_fill(p.hover_surface)
             .press_scale(0.97)
             .focusable(true)
-            .on_press(|st: &mut UiState| st.cancel_edit());
+            .on_press(|st: &mut UiState| st.dismiss_edit());
     }
 
     let mut save_btn = row()

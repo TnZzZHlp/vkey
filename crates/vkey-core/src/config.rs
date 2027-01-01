@@ -173,6 +173,50 @@ impl LockTimeout {
     }
 }
 
+/// Configurable background vault auto-sync interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "minutes", rename_all = "snake_case")]
+pub enum SyncInterval {
+    Minutes(u32),
+    Disabled,
+}
+
+impl Default for SyncInterval {
+    fn default() -> Self {
+        Self::Minutes(15)
+    }
+}
+
+impl SyncInterval {
+    pub const PRESETS: &'static [SyncInterval] = &[
+        SyncInterval::Minutes(5),
+        SyncInterval::Minutes(15),
+        SyncInterval::Minutes(30),
+        SyncInterval::Minutes(60),
+        SyncInterval::Disabled,
+    ];
+
+    pub fn as_duration(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Minutes(m) if m > 0 => {
+                Some(std::time::Duration::from_secs(u64::from(m) * 60))
+            }
+            Self::Minutes(_) | Self::Disabled => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minutes(5) => "5 分钟",
+            Self::Minutes(15) => "15 分钟",
+            Self::Minutes(30) => "30 分钟",
+            Self::Minutes(60) => "60 分钟",
+            Self::Minutes(_) => "自定义",
+            Self::Disabled => "关闭",
+        }
+    }
+}
+
 /// UI color theme preference (defaults to following the OS system theme).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -287,6 +331,7 @@ pub struct VkeyConfig {
     pub email: String,
     pub device_id: String,
     pub theme_mode: ThemeMode,
+    pub sync_interval: SyncInterval,
     pub lock_timeout: LockTimeout,
     pub lock_on_session_lock: bool,
     pub lock_on_suspend: bool,
@@ -310,6 +355,7 @@ impl Default for VkeyConfig {
             email: String::new(),
             device_id: Uuid::new_v4().to_string(),
             theme_mode: ThemeMode::System,
+            sync_interval: SyncInterval::default(),
             lock_timeout: LockTimeout::Never,
             lock_on_session_lock: false,
             lock_on_suspend: false,
@@ -433,6 +479,32 @@ mod tests {
         assert_eq!(loaded.update_channel, current_build_channel());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_interval_roundtrip_legacy_default_and_zero_guard() {
+        let legacy: VkeyConfig = serde_json::from_str(r#"{"email":"carol@example.com"}"#).unwrap();
+        assert_eq!(legacy.sync_interval, SyncInterval::Minutes(15));
+        assert_eq!(
+            legacy.sync_interval.as_duration(),
+            Some(std::time::Duration::from_secs(900))
+        );
+
+        let disabled: VkeyConfig =
+            serde_json::from_str(r#"{"sync_interval":{"mode":"disabled"}}"#).unwrap();
+        assert_eq!(disabled.sync_interval, SyncInterval::Disabled);
+        assert_eq!(disabled.sync_interval.as_duration(), None);
+
+        let custom: VkeyConfig =
+            serde_json::from_str(r#"{"sync_interval":{"mode":"minutes","minutes":5}}"#).unwrap();
+        assert_eq!(custom.sync_interval, SyncInterval::Minutes(5));
+        assert_eq!(
+            custom.sync_interval.as_duration(),
+            Some(std::time::Duration::from_secs(300))
+        );
+
+        // Zero-minute manual JSON edit must be treated as disabled to prevent tight polling loops.
+        assert_eq!(SyncInterval::Minutes(0).as_duration(), None);
     }
 
     #[test]

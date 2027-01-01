@@ -563,6 +563,7 @@ fn fetch_vault_item_for_session<C: DaemonClient>(
     match client.call(RpcRequest::GetVaultItemForSession {
         id,
         expected_session_id,
+        touch_activity: true,
     })? {
         RpcResponse::VaultItem(item) => Ok(item),
         RpcResponse::Error { message } => Err(map_rpc_error(message)),

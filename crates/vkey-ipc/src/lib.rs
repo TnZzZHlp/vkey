@@ -145,12 +145,20 @@ pub struct DaemonStatus {
     /// Monotonic revision bumped on every daemon sync state transition (login, sync ok/err, cache clear, logout).
     #[serde(default)]
     pub sync_revision: u64,
+    /// Monotonic revision bumped ONLY when vault content actually commits (login, sync success,
+    /// post-mutation sync), independent of subsequent failed sync attempts.
+    #[serde(default)]
+    pub vault_revision: u64,
     pub agent_pipe: AgentPipeStatus,
     pub windows_hello_available: bool,
     pub windows_hello_enabled: bool,
     pub has_dpapi_wrapped_key: bool,
     pub session_monitor_active: bool,
     pub update: UpdateInfo,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Sensitive string wrapper that zeroizes on drop after deserialization.
@@ -227,6 +235,10 @@ pub enum RpcRequest {
     GetVaultItemForSession {
         id: String,
         expected_session_id: u64,
+        /// Passive background UI refreshes set `touch_activity = false` so auto-sync reloads
+        /// never reset daemon inactivity auto-lock timers.
+        #[serde(default = "default_true")]
+        touch_activity: bool,
     },
     /// Updates an existing vault item on the server and refreshes local vault state.
     UpdateVaultItem {
@@ -282,10 +294,12 @@ impl fmt::Debug for RpcRequest {
             Self::GetVaultItemForSession {
                 id,
                 expected_session_id,
+                touch_activity,
             } => f
                 .debug_struct("RpcRequest::GetVaultItemForSession")
                 .field("id", id)
                 .field("expected_session_id", expected_session_id)
+                .field("touch_activity", touch_activity)
                 .finish(),
             Self::UpdateVaultItem {
                 expected_session_id,
@@ -611,6 +625,7 @@ mod tests {
         assert_eq!(status.last_sync_at, None);
         assert!(!status.last_sync_failed);
         assert_eq!(status.sync_revision, 0);
+        assert_eq!(status.vault_revision, 0);
         assert_eq!(status.update.current_channel, UpdateChannel::Stable);
         assert_eq!(status.update.checked_channel, None);
         assert_eq!(status.update.available_channel, None);
@@ -645,6 +660,7 @@ mod tests {
         let session_get_json = serde_json::to_string(&RpcRequest::GetVaultItemForSession {
             id: "item-1".into(),
             expected_session_id: 42,
+            touch_activity: false,
         })
         .unwrap();
         let session_get: RpcRequest = serde_json::from_str(&session_get_json).unwrap();
@@ -652,7 +668,22 @@ mod tests {
             session_get,
             RpcRequest::GetVaultItemForSession {
                 ref id,
-                expected_session_id: 42
+                expected_session_id: 42,
+                touch_activity: false,
+            } if id == "item-1"
+        ));
+
+        // Legacy GetVaultItemForSession payload without `touch_activity` defaults to `true`.
+        let legacy_session_get: RpcRequest = serde_json::from_str(
+            r#"{"method":"get_vault_item_for_session","params":{"id":"item-1","expected_session_id":42}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_session_get,
+            RpcRequest::GetVaultItemForSession {
+                ref id,
+                expected_session_id: 42,
+                touch_activity: true,
             } if id == "item-1"
         ));
     }

@@ -12,7 +12,7 @@ use crate::theme::{
 use crate::{AsyncRpcKind, UiState};
 use rune::tok::motion;
 use rune::{El, ScrollSpec, col, el, row, text};
-use vkey_core::{LockTimeout, ThemeMode, UpdateChannel, format_display_version};
+use vkey_core::{LockTimeout, SyncInterval, ThemeMode, UpdateChannel, format_display_version};
 use vkey_ipc::AgentPipeStatus;
 
 fn setting_row(left: El, right: El) -> El {
@@ -115,6 +115,47 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .to_uppercase()
         .to_string();
 
+    let mut sync_interval_row = row().gap(GUTTER_XS);
+    for &preset in SyncInterval::PRESETS {
+        let active = s.config.sync_interval == preset;
+        let short_label = match preset {
+            SyncInterval::Minutes(5) => "5m",
+            SyncInterval::Minutes(15) => "15m",
+            SyncInterval::Minutes(30) => "30m",
+            SyncInterval::Minutes(60) => "1h",
+            SyncInterval::Minutes(_) => "自定义",
+            SyncInterval::Disabled => "关闭",
+        };
+        sync_interval_row = sync_interval_row.child(
+            el().key(format!("sync-interval-{preset:?}"))
+                .px(8.0)
+                .py(4.0)
+                .radius(R_SM)
+                .fill(if active {
+                    p.primary
+                } else {
+                    p.surface_container_low
+                })
+                .border(1.0, if active { p.primary } else { p.outline_variant })
+                .hover_fill(if active {
+                    p.primary_hover
+                } else {
+                    p.hover_surface
+                })
+                .press_scale(0.96)
+                .focusable(true)
+                .motion(motion::SNAPPY)
+                .on_press(move |st: &mut UiState| {
+                    st.update_config(|cfg| cfg.sync_interval = preset);
+                })
+                .child(
+                    text(short_label)
+                        .font(LABEL_SM)
+                        .color(if active { p.on_primary } else { p.on_surface }),
+                ),
+        );
+    }
+
     let account_card = card(p)
         .key("settings-account-card")
         .child(setting_row(
@@ -166,6 +207,11 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                         .font(MONO_SM)
                         .color(p.on_surface),
                 ),
+        ))
+        .child(divider_h(p))
+        .child(setting_row(
+            text("自动同步间隔").font(LABEL_LG).color(p.on_surface),
+            sync_interval_row,
         ))
         .child(divider_h(p))
         .child(setting_row(

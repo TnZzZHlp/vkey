@@ -262,15 +262,23 @@ fn read_cached_sync_timestamp(path: &std::path::Path) -> Option<u64> {
 #[derive(Debug, Default, Clone, Copy)]
 struct SyncStatusState {
     last_sync_at: Option<u64>,
+    last_sync_instant: Option<Instant>,
     last_sync_failed: bool,
     sync_revision: u64,
+    vault_revision: u64,
 }
 
 impl SyncStatusState {
     fn record_success(&mut self, synced_at: u64) {
         self.last_sync_at = (synced_at != 0).then_some(synced_at);
+        self.last_sync_instant = Some(Instant::now());
         self.last_sync_failed = false;
         self.sync_revision = self.sync_revision.wrapping_add(1);
+        self.vault_revision = self.vault_revision.wrapping_add(1);
+    }
+
+    fn record_vault_content_updated(&mut self) {
+        self.vault_revision = self.vault_revision.wrapping_add(1);
     }
 
     fn record_failure(&mut self) {
@@ -280,8 +288,85 @@ impl SyncStatusState {
 
     fn clear(&mut self) {
         self.last_sync_at = None;
+        self.last_sync_instant = None;
         self.last_sync_failed = false;
         self.sync_revision = self.sync_revision.wrapping_add(1);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoSyncSignal {
+    /// Only `sync_interval` configuration changed; recomputes schedule without clearing 401 halt.
+    ConfigChanged,
+    /// Explicit sync succeeded (Login, manual Sync, post-mutation sync); clears pending retries and 401 halt.
+    SyncSucceeded,
+    /// New session unlocked via DPAPI auto-recovery or Windows Hello; schedules a short delayed sync.
+    Unlocked,
+    /// OS resumed from sleep/hibernation or screen unlocked; debounced by cooldown and backoff.
+    SystemResumed,
+    /// Cache cleared or vault locked/logged out; cancels pending events/retries without clearing same-session 401 halt.
+    CacheOrSessionReset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingEventKind {
+    Unlock,
+    Resume,
+    Retry,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AutoSyncTiming {
+    unlock_delay: Duration,
+    resume_delay: Duration,
+    event_cooldown: Duration,
+    retry_backoffs: [Duration; 2],
+    #[cfg(test)]
+    periodic_interval_override: Option<Duration>,
+}
+
+impl Default for AutoSyncTiming {
+    fn default() -> Self {
+        Self {
+            unlock_delay: Duration::from_secs(2),
+            resume_delay: Duration::from_secs(3),
+            event_cooldown: Duration::from_secs(60),
+            retry_backoffs: [Duration::from_secs(30), Duration::from_secs(120)],
+            #[cfg(test)]
+            periodic_interval_override: None,
+        }
+    }
+}
+
+impl AutoSyncTiming {
+    fn effective_periodic_interval(&self, configured: Option<Duration>) -> Option<Duration> {
+        let dur = configured?;
+        #[cfg(test)]
+        if let Some(override_dur) = self.periodic_interval_override {
+            return Some(override_dur);
+        }
+        Some(dur)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncTriggerMode {
+    Manual,
+    Auto,
+}
+
+enum SyncOutcome {
+    Manual(Box<RpcResponse>),
+    AutoSuccess,
+    AutoSkippedLocked,
+    AutoSkippedBusy,
+    AutoTransientError,
+    AutoAuthRequired { session_id: u64 },
+}
+
+impl SyncOutcome {
+    fn manual(resp: RpcResponse) -> Self {
+        Self::Manual(Box::new(resp))
     }
 }
 
@@ -368,6 +453,7 @@ struct DaemonShared {
     /// Single mutex protecting `UpdateInfo`, `pending_manifest`, and `channel_generation` atomically.
     update_state: Mutex<UpdateCheckState>,
     staged_update: Mutex<Option<StagedUpdate>>,
+    auto_sync_tx: mpsc::UnboundedSender<AutoSyncSignal>,
     shutdown: Notify,
 }
 
@@ -447,6 +533,10 @@ impl DaemonShared {
         self.shutdown.notify_waiters();
     }
 
+    fn notify_auto_sync(&self, signal: AutoSyncSignal) {
+        let _ = self.auto_sync_tx.send(signal);
+    }
+
     fn config_snapshot(&self) -> VkeyConfig {
         self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -459,6 +549,7 @@ impl DaemonShared {
             vault.lock();
             info!(reason, "vault locked and sensitive memory zeroized");
         }
+        self.notify_auto_sync(AutoSyncSignal::CacheOrSessionReset);
     }
 
     fn try_persist_session_bundle_locked(&self, vault: &VaultState, cfg: &VkeyConfig) -> bool {
@@ -508,6 +599,7 @@ impl DaemonShared {
             info!(reason, "vault manually locked and sensitive memory zeroized");
         }
         cfg.manually_locked = true;
+        self.notify_auto_sync(AutoSyncSignal::CacheOrSessionReset);
         cfg.save(&self.config_path)
             .map_err(|e| format!("保存锁定状态失败: {e}"))
     }
@@ -547,6 +639,7 @@ impl DaemonShared {
             last_sync_at: sync_state.last_sync_at,
             last_sync_failed: sync_state.last_sync_failed,
             sync_revision: sync_state.sync_revision,
+            vault_revision: sync_state.vault_revision,
             agent_pipe: pipe,
             windows_hello_available: is_windows_hello_available(),
             windows_hello_enabled: cfg.windows_hello_enabled,
@@ -723,6 +816,7 @@ async fn run_async(
 
     let mut initial_cache = load_cached_vault(&vault_cache_path);
     let initial_sync_at = initial_cache.as_ref().and_then(|(_, ts)| *ts);
+    let (auto_sync_tx, auto_sync_rx) = mpsc::unbounded_channel();
     let shared = Arc::new(DaemonShared {
         lock_policy: Mutex::new(LockPolicy::new(config.lock_timeout, Instant::now())),
         agent_pipe_status: Mutex::new(AgentPipeStatus::Listening {
@@ -746,9 +840,12 @@ async fn run_async(
         shutdown_signaled: AtomicBool::new(false),
         sync_status: Mutex::new(SyncStatusState {
             last_sync_at: initial_sync_at,
+            last_sync_instant: None,
             last_sync_failed: false,
             sync_revision: 0,
+            vault_revision: 0,
         }),
+        auto_sync_tx,
         shutdown: Notify::new(),
     });
 
@@ -785,6 +882,7 @@ async fn run_async(
                                 cached_keys,
                             );
                         shared.touch_activity();
+                        shared.notify_auto_sync(AutoSyncSignal::Unlocked);
                         info!(count, key_count, "auto-recovered unlocked vault on startup via DPAPI");
                     }
                 }
@@ -805,7 +903,7 @@ async fn run_async(
         });
     }
 
-    // 1. Register Win32 WTS_SESSION_LOCK and PBT_APMSUSPEND listener.
+    // 1. Register Win32 WTS_SESSION_LOCK/UNLOCK and PBT_APMSUSPEND/RESUME listener.
     {
         let s = shared.clone();
         spawn_session_monitor(move |ev| {
@@ -817,8 +915,26 @@ async fn run_async(
                 SystemEvent::Suspend if cfg.lock_on_suspend => {
                     s.lock_vault("PBT_APMSUSPEND");
                 }
+                SystemEvent::SessionUnlock | SystemEvent::Resume => {
+                    let is_unlocked = s
+                        .vault
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_unlocked();
+                    if is_unlocked && cfg.sync_interval.as_duration().is_some() {
+                        s.notify_auto_sync(AutoSyncSignal::SystemResumed);
+                    }
+                }
                 _ => {}
             }
+        });
+    }
+
+    // 1b. Event-driven & periodic background vault auto-sync scheduler.
+    {
+        let s = shared.clone();
+        tokio::spawn(async move {
+            run_auto_sync_scheduler(s, auto_sync_rx, AutoSyncTiming::default()).await;
         });
     }
 
@@ -1409,8 +1525,14 @@ async fn commit_post_mutation_sync(
         if shared.lock_generation.load(Ordering::SeqCst) == gen_before
             && vault.session_id() == Some(expected_session_id)
         {
-            if let Some(del_id) = deleted_item_id {
-                let _ = vault.remove_item_for_session(expected_session_id, del_id);
+            if let Some(del_id) = deleted_item_id
+                && vault.remove_item_for_session(expected_session_id, del_id)
+            {
+                shared
+                    .sync_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_vault_content_updated();
             }
             if shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before {
                 let _ = remove_file_if_exists(&shared.vault_cache_path);
@@ -1461,7 +1583,13 @@ async fn commit_post_mutation_sync(
     if cache_still_valid {
         if let Err(e) = write_file_atomic(&shared.vault_cache_path, &cache_json) {
             if let Some(del_id) = deleted_item_id {
-                let _ = vault.remove_item_for_session(expected_session_id, del_id);
+                if vault.remove_item_for_session(expected_session_id, del_id) {
+                    shared
+                        .sync_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_vault_content_updated();
+                }
                 let _ = remove_file_if_exists(&shared.vault_cache_path);
             }
             shared
@@ -1479,11 +1607,667 @@ async fn commit_post_mutation_sync(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .record_success(synced_at);
+        shared.notify_auto_sync(AutoSyncSignal::SyncSucceeded);
     } else {
         // User cleared disk cache concurrently: still refresh in-memory vault without recreating cache file.
-        let _ = vault.replace_vault_for_session(expected_session_id, folders, items, keys);
+        if vault.replace_vault_for_session(expected_session_id, folders, items, keys) {
+            shared
+                .sync_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_vault_content_updated();
+        }
     }
     Ok(())
+}
+
+async fn perform_sync(shared: &Arc<DaemonShared>, mode: SyncTriggerMode) -> SyncOutcome {
+    // Capture generations and session BEFORE acquiring the serialization lock so a
+    // queued sync cannot survive a lock, logout, account switch, or cache clear.
+    let gen_before = shared.lock_generation.load(Ordering::SeqCst);
+    let cache_gen_before = shared.cache_generation.load(Ordering::SeqCst);
+    let queued_session_id = {
+        let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+        vault.session_id()
+    };
+
+    if mode == SyncTriggerMode::Auto && queued_session_id.is_none() {
+        return SyncOutcome::AutoSkippedLocked;
+    }
+
+    let _sync_guard = match mode {
+        SyncTriggerMode::Manual => shared.sync_op_lock.lock().await,
+        SyncTriggerMode::Auto => match shared.sync_op_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return SyncOutcome::AutoSkippedBusy,
+        },
+    };
+
+    if shared.lock_generation.load(Ordering::SeqCst) != gen_before
+        || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
+    {
+        return match mode {
+            SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                message: "同步排队期间会话或缓存状态已变更，已取消".into(),
+            }),
+            SyncTriggerMode::Auto => SyncOutcome::AutoSkippedLocked,
+        };
+    }
+
+    let (session_id, bound_server_url, token, user_key) = {
+        let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+        if queued_session_id.is_none() || vault.session_id() != queued_session_id {
+            return match mode {
+                SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                    message: "Vault 未解锁或会话已变更，请重新登录".into(),
+                }),
+                SyncTriggerMode::Auto => SyncOutcome::AutoSkippedLocked,
+            };
+        }
+        if shared.dpapi_persist_dirty.load(Ordering::SeqCst) {
+            let cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = shared.try_persist_session_bundle_locked(&vault, &cur_cfg);
+        }
+        match (
+            vault.session_id(),
+            vault.session_server_url(),
+            vault.access_token(),
+            vault.user_key(),
+        ) {
+            (Some(sid), Some(srv), Some(t), Some(k)) if !t.is_empty() => (
+                sid,
+                srv.to_string(),
+                Zeroizing::new(t.to_string()),
+                k.clone(),
+            ),
+            _ => {
+                return match mode {
+                    SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                        message: "Vault 未解锁或缺少有效会话令牌，请重新登录".into(),
+                    }),
+                    SyncTriggerMode::Auto => SyncOutcome::AutoSkippedLocked,
+                };
+            }
+        }
+    };
+
+    let record_sync_failure_if_current =
+        |message: String, relogin_required: bool| -> SyncOutcome {
+            let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+            let session_current = vault.session_id() == Some(session_id);
+            let cache_current = shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before;
+            let sync_revision = if session_current && cache_current {
+                let mut st = shared
+                    .sync_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.record_failure();
+                Some(st.sync_revision)
+            } else {
+                None
+            };
+            match mode {
+                SyncTriggerMode::Manual => match sync_revision {
+                    Some(rev) => SyncOutcome::manual(RpcResponse::SyncError {
+                        message,
+                        sync_revision: rev,
+                        relogin_required,
+                    }),
+                    None => SyncOutcome::manual(RpcResponse::Error { message }),
+                },
+                SyncTriggerMode::Auto => {
+                    if !session_current {
+                        SyncOutcome::AutoSkippedLocked
+                    } else if relogin_required {
+                        // Deterministic auth rejection MUST halt the session even if ClearCache
+                        // bumped `cache_generation` while the sync request was in flight.
+                        warn!(%message, "background auto-sync paused until re-login");
+                        SyncOutcome::AutoAuthRequired { session_id }
+                    } else if !cache_current {
+                        SyncOutcome::AutoSkippedLocked
+                    } else {
+                        warn!(%message, "background auto-sync failed");
+                        SyncOutcome::AutoTransientError
+                    }
+                }
+            }
+        };
+
+    // Always send bearer token strictly to the server URL that issued this session.
+    let client = match BitwardenClient::new(&bound_server_url) {
+        Ok(c) => c,
+        Err(e) => {
+            return record_sync_failure_if_current(e.to_string(), false);
+        }
+    };
+    let sync_result = match client.fetch_encrypted_vault(&token).await {
+        Ok(v) => Ok(v),
+        Err(BitwardenError::Server { status: 401, .. }) => {
+            // Re-verify session is still live BEFORE copying refresh_token or hitting
+            // `/identity/connect/token`, so a Lock/Logout during the first request never
+            // triggers an orphaned token rotation.
+            let refresh_token = {
+                let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                if vault.session_id() != Some(session_id) {
+                    return match mode {
+                        SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                            message: "同步期间会话已锁定或变更，已取消刷新令牌".into(),
+                        }),
+                        SyncTriggerMode::Auto => SyncOutcome::AutoSkippedLocked,
+                    };
+                }
+                vault
+                    .refresh_token()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|rt| Zeroizing::new(rt.to_string()))
+            };
+            let Some(rt) = refresh_token else {
+                return record_sync_failure_if_current(
+                    "登录会话已过期（401），当前本地会话缺少刷新令牌，请锁定后使用主密码重新登录以启用自动续期".into(),
+                    true,
+                );
+            };
+            info!("vault sync returned 401; attempting OAuth2 refresh_token exchange");
+            let refreshed = match client.refresh_access_token(&rt).await {
+                Ok(r) => r,
+                Err(BitwardenError::RefreshTokenRejected { message, .. }) => {
+                    return record_sync_failure_if_current(
+                        format!(
+                            "登录会话已过期且刷新令牌已失效，请锁定后使用主密码重新登录（{message}）"
+                        ),
+                        true,
+                    );
+                }
+                Err(BitwardenError::Server { status, message }) => {
+                    return record_sync_failure_if_current(
+                        format!("刷新访问令牌失败（HTTP {status}）：{message}"),
+                        false,
+                    );
+                }
+                Err(BitwardenError::Http(http_err)) => {
+                    return record_sync_failure_if_current(
+                        format!("刷新访问令牌时遇到临时网络错误，请稍后重试（{http_err}）"),
+                        false,
+                    );
+                }
+                Err(other_err) => {
+                    return record_sync_failure_if_current(
+                        format!("刷新访问令牌失败：{other_err}"),
+                        false,
+                    );
+                }
+            };
+            drop(rt);
+            // Commit rotated tokens strictly based on active `session_id` (NOT
+            // `cache_generation` or recovery-policy toggles) so a concurrent `ClearCache`
+            // or settings toggle can never discard a server-rotated refresh token.
+            {
+                let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                if !vault.update_tokens_for_session(
+                    session_id,
+                    refreshed.access_token.clone(),
+                    refreshed.refresh_token.clone(),
+                ) {
+                    return match mode {
+                        SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                            message: "刷新令牌期间发生锁定或会话变更事件，已丢弃结果".into(),
+                        }),
+                        SyncTriggerMode::Auto => SyncOutcome::AutoSkippedLocked,
+                    };
+                }
+                let _ = shared.try_persist_session_bundle_locked(&vault, &cur_cfg);
+            }
+            if shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before {
+                return match mode {
+                    SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                        message: "同步期间缓存状态已变更，已保留新令牌并取消缓存写入".into(),
+                    }),
+                    SyncTriggerMode::Auto => SyncOutcome::AutoSkippedLocked,
+                };
+            }
+            match client.fetch_encrypted_vault(&refreshed.access_token).await {
+                Ok(v) => Ok(v),
+                Err(BitwardenError::Server { status: 401, .. }) => {
+                    return record_sync_failure_if_current(
+                        "登录会话已过期（401），刷新令牌后同步仍被拒绝，请锁定后使用主密码重新登录".into(),
+                        true,
+                    );
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    match sync_result {
+        Ok(encrypted_vault) => {
+            if shared.lock_generation.load(Ordering::SeqCst) != gen_before
+                || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
+            {
+                return match mode {
+                    SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                        message: "同步期间发生锁定或缓存变更事件，已丢弃结果".into(),
+                    }),
+                    SyncTriggerMode::Auto => SyncOutcome::AutoSkippedLocked,
+                };
+            }
+            let synced_at = current_unix_secs();
+            let cache_json = match serialize_cached_vault(&encrypted_vault, synced_at) {
+                Ok(j) => j,
+                Err(e) => {
+                    let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                    if shared.lock_generation.load(Ordering::SeqCst) == gen_before
+                        && shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
+                        && vault.session_id() == Some(session_id)
+                    {
+                        shared
+                            .sync_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_failure();
+                    }
+                    return match mode {
+                        SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                            message: format!("序列化同步缓存失败: {e}"),
+                        }),
+                        SyncTriggerMode::Auto => {
+                            warn!(%e, "background auto-sync cache serialization failed");
+                            SyncOutcome::AutoTransientError
+                        }
+                    };
+                }
+            };
+            let (folders, items, keys) = extract_vault_data(encrypted_vault, &user_key);
+            let item_count = items.len();
+            let key_count = keys.len();
+            {
+                let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.lock_generation.load(Ordering::SeqCst) != gen_before
+                    || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
+                    || vault.session_id() != Some(session_id)
+                {
+                    return match mode {
+                        SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                            message: "同步期间会话或缓存状态已变更，已丢弃结果".into(),
+                        }),
+                        SyncTriggerMode::Auto => SyncOutcome::AutoSkippedLocked,
+                    };
+                }
+                if let Err(e) = write_file_atomic(&shared.vault_cache_path, &cache_json) {
+                    shared
+                        .sync_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_failure();
+                    return match mode {
+                        SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                            message: format!("写入本地加密缓存失败，已中止同步提交: {e}"),
+                        }),
+                        SyncTriggerMode::Auto => {
+                            warn!(%e, "background auto-sync cache write failed");
+                            SyncOutcome::AutoTransientError
+                        }
+                    };
+                }
+                if !vault.replace_vault_for_session(session_id, folders, items, keys) {
+                    return match mode {
+                        SyncTriggerMode::Manual => SyncOutcome::manual(RpcResponse::Error {
+                            message: "同步期间会话已变更或锁定，已丢弃结果".into(),
+                        }),
+                        SyncTriggerMode::Auto => SyncOutcome::AutoSkippedLocked,
+                    };
+                }
+                shared
+                    .sync_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_success(synced_at);
+            }
+            match mode {
+                SyncTriggerMode::Manual => {
+                    shared.touch_activity();
+                    shared.notify_auto_sync(AutoSyncSignal::SyncSucceeded);
+                    SyncOutcome::manual(RpcResponse::Ok {
+                        message: format!(
+                            "同步完成，共 {item_count} 条凭据（含 {key_count} 个 SSH 密钥）"
+                        ),
+                    })
+                }
+                SyncTriggerMode::Auto => {
+                    info!(item_count, key_count, "background vault auto-sync completed");
+                    SyncOutcome::AutoSuccess
+                }
+            }
+        }
+        Err(e) => record_sync_failure_if_current(e.to_string(), false),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SchedulerSnapshot {
+    interval: Option<Duration>,
+    session_id: Option<u64>,
+    last_sync_elapsed: Option<Duration>,
+    last_sync_at: Option<u64>,
+}
+
+impl SchedulerSnapshot {
+    fn from_shared(shared: &DaemonShared, timing: &AutoSyncTiming) -> Self {
+        let interval =
+            timing.effective_periodic_interval(shared.config_snapshot().sync_interval.as_duration());
+        let session_id = shared
+            .vault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_id();
+        let sync_state = *shared
+            .sync_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self {
+            interval,
+            session_id,
+            last_sync_elapsed: sync_state.last_sync_instant.map(|i| i.elapsed()),
+            last_sync_at: sync_state.last_sync_at,
+        }
+    }
+}
+
+/// Pure, clock-injected state machine for background auto-sync scheduling so every transition
+/// (deduplication, unified backoff, config changes, cache clears, and 401 halt) can be verified
+/// deterministically without real wall-clock sleeps.
+struct AutoSyncSchedulerState {
+    timing: AutoSyncTiming,
+    tracked_session_id: Option<u64>,
+    auth_halted_session_id: Option<u64>,
+    pending_event: Option<(tokio::time::Instant, PendingEventKind)>,
+    retry_attempt: usize,
+    retry_not_before: Option<tokio::time::Instant>,
+    last_periodic_attempt: Option<tokio::time::Instant>,
+}
+
+impl AutoSyncSchedulerState {
+    fn new(timing: AutoSyncTiming) -> Self {
+        Self {
+            timing,
+            tracked_session_id: None,
+            auth_halted_session_id: None,
+            pending_event: None,
+            retry_attempt: 0,
+            retry_not_before: None,
+            last_periodic_attempt: None,
+        }
+    }
+
+    fn sync_session_tracking(&mut self, current_session_id: Option<u64>) {
+        if current_session_id != self.tracked_session_id {
+            self.tracked_session_id = current_session_id;
+            self.last_periodic_attempt = None;
+            self.pending_event = None;
+            self.retry_attempt = 0;
+            self.retry_not_before = None;
+            if current_session_id != self.auth_halted_session_id {
+                self.auth_halted_session_id = None;
+            }
+        }
+    }
+
+    fn next_deadline(
+        &mut self,
+        snap: SchedulerSnapshot,
+        now: tokio::time::Instant,
+        wall_now_secs: u64,
+    ) -> Option<tokio::time::Instant> {
+        self.sync_session_tracking(snap.session_id);
+        let Some(interval) = snap.interval else {
+            // Cancel queued events while disabled, but preserve `retry_not_before` for the
+            // active session so toggling Disabled -> Enabled cannot bypass backoff.
+            self.pending_event = None;
+            self.retry_attempt = 0;
+            return None;
+        };
+        if snap.session_id.is_none() || snap.session_id == self.auth_halted_session_id {
+            return None;
+        }
+
+        let attempt_elapsed = self
+            .last_periodic_attempt
+            .map(|inst| now.saturating_duration_since(inst));
+        let elapsed = match (snap.last_sync_elapsed, attempt_elapsed) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => snap
+                .last_sync_at
+                .map_or(Duration::ZERO, |ts| Duration::from_secs(wall_now_secs.saturating_sub(ts))),
+        };
+        let remaining = interval.saturating_sub(elapsed);
+        let mut periodic_deadline = now + remaining;
+        if let Some(not_before) = self.retry_not_before {
+            periodic_deadline = periodic_deadline.max(not_before);
+        }
+
+        match self.pending_event.map(|(d, _)| d) {
+            Some(ev_deadline) => Some(ev_deadline.min(periodic_deadline)),
+            None => Some(periodic_deadline),
+        }
+    }
+
+    fn on_signal(
+        &mut self,
+        sig: AutoSyncSignal,
+        snap: SchedulerSnapshot,
+        now: tokio::time::Instant,
+    ) {
+        self.sync_session_tracking(snap.session_id);
+        match sig {
+            AutoSyncSignal::ConfigChanged => {
+                // Only clear session state when session actually changed (handled by sync_session_tracking);
+                // changing sync_interval (including Disabled -> Enabled) must NOT clear
+                // `last_periodic_attempt`, `retry_not_before`, or 401 halt.
+                if snap.interval.is_none() {
+                    self.pending_event = None;
+                    self.retry_attempt = 0;
+                }
+            }
+            AutoSyncSignal::SyncSucceeded => {
+                self.auth_halted_session_id = None;
+                self.pending_event = None;
+                self.retry_attempt = 0;
+                self.retry_not_before = None;
+                self.last_periodic_attempt = None;
+            }
+            AutoSyncSignal::CacheOrSessionReset => {
+                if snap.session_id != self.auth_halted_session_id {
+                    self.auth_halted_session_id = None;
+                }
+                self.pending_event = None;
+                self.retry_attempt = 0;
+                self.retry_not_before = None;
+                // Anchor next periodic check from now so clearing disk cache does not
+                // immediately recreate the cache file before the next interval elapses.
+                self.last_periodic_attempt = Some(now);
+            }
+            AutoSyncSignal::Unlocked => {
+                self.auth_halted_session_id = None;
+                self.retry_attempt = 0;
+                self.retry_not_before = None;
+                // Anchor periodic deadline from now so an expired disk cache timestamp
+                // never fires a duplicate periodic sync ahead of the unlock_delay sync.
+                self.last_periodic_attempt = Some(now);
+                if snap.interval.is_some() {
+                    let target = now + self.timing.unlock_delay;
+                    self.pending_event = Some(match self.pending_event {
+                        Some((existing, kind)) if existing <= target => (existing, kind),
+                        _ => (target, PendingEventKind::Unlock),
+                    });
+                }
+            }
+            AutoSyncSignal::SystemResumed => {
+                if snap.interval.is_some() {
+                    let recently_synced = snap
+                        .last_sync_elapsed
+                        .is_some_and(|e| e < self.timing.event_cooldown);
+                    if snap.session_id.is_some()
+                        && snap.session_id != self.auth_halted_session_id
+                        && !recently_synced
+                    {
+                        let mut target = now + self.timing.resume_delay;
+                        if let Some(not_before) = self.retry_not_before {
+                            target = target.max(not_before);
+                        }
+                        self.pending_event = Some(match self.pending_event {
+                            Some((existing, kind)) if existing <= target => (existing, kind),
+                            _ => (target, PendingEventKind::Resume),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates a fired deadline. Returns `Some(fired_event_kind)` when a sync should execute now.
+    fn on_deadline_fired(
+        &mut self,
+        snap: SchedulerSnapshot,
+        now: tokio::time::Instant,
+    ) -> Option<Option<PendingEventKind>> {
+        self.sync_session_tracking(snap.session_id);
+        let fired_event = self
+            .pending_event
+            .and_then(|(d, kind)| (d <= now).then_some(kind));
+        if fired_event.is_some() {
+            self.pending_event = None;
+        }
+        if snap.interval.is_none() {
+            self.retry_attempt = 0;
+            self.retry_not_before = None;
+            return None;
+        }
+        if snap.session_id.is_none() || snap.session_id == self.auth_halted_session_id {
+            self.retry_attempt = 0;
+            self.retry_not_before = None;
+            return None;
+        }
+        if fired_event == Some(PendingEventKind::Resume)
+            && snap
+                .last_sync_elapsed
+                .is_some_and(|e| e < self.timing.event_cooldown)
+        {
+            return None;
+        }
+        if fired_event.is_none() {
+            self.last_periodic_attempt = Some(now);
+        }
+        Some(fired_event)
+    }
+
+    fn on_sync_outcome(
+        &mut self,
+        fired_event: Option<PendingEventKind>,
+        outcome: &SyncOutcome,
+        now: tokio::time::Instant,
+    ) {
+        match outcome {
+            SyncOutcome::AutoSuccess => {
+                self.pending_event = None;
+                self.retry_attempt = 0;
+                self.retry_not_before = None;
+                self.auth_halted_session_id = None;
+                self.last_periodic_attempt = None;
+            }
+            SyncOutcome::AutoSkippedLocked => {
+                self.pending_event = None;
+                self.retry_attempt = 0;
+                self.retry_not_before = None;
+            }
+            SyncOutcome::AutoSkippedBusy => {
+                self.retry_attempt = 0;
+                self.retry_not_before = None;
+                if fired_event.is_none() {
+                    self.last_periodic_attempt = Some(now);
+                }
+            }
+            SyncOutcome::AutoAuthRequired { session_id } => {
+                self.auth_halted_session_id = Some(*session_id);
+                self.pending_event = None;
+                self.retry_attempt = 0;
+                self.retry_not_before = None;
+            }
+            SyncOutcome::AutoTransientError => {
+                if fired_event.is_some() && self.retry_attempt < self.timing.retry_backoffs.len() {
+                    let delay = self.timing.retry_backoffs[self.retry_attempt];
+                    self.retry_attempt += 1;
+                    let next_try = now + delay;
+                    self.pending_event = Some((next_try, PendingEventKind::Retry));
+                    self.retry_not_before = Some(next_try);
+                } else {
+                    // Periodic failure or exhausted short retries: enforce unified backoff floor
+                    // so any queued pending event cannot fire immediately ahead of backoff.
+                    self.retry_attempt = 0;
+                    self.last_periodic_attempt = Some(now);
+                    let cooldown_until = now + self.timing.retry_backoffs[0];
+                    self.retry_not_before = Some(cooldown_until);
+                    if let Some((ev_at, kind)) = self.pending_event {
+                        self.pending_event = Some((ev_at.max(cooldown_until), kind));
+                    }
+                }
+            }
+            SyncOutcome::Manual(_) => {
+                unreachable!("auto sync never returns SyncOutcome::Manual")
+            }
+        }
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn run_auto_sync_scheduler(
+    shared: Arc<DaemonShared>,
+    mut signal_rx: mpsc::UnboundedReceiver<AutoSyncSignal>,
+    timing: AutoSyncTiming,
+) {
+    let mut state = AutoSyncSchedulerState::new(timing);
+
+    loop {
+        let shutdown_fut = shared.shutdown.notified();
+        tokio::pin!(shutdown_fut);
+        if shared.shutdown_signaled.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let snap = SchedulerSnapshot::from_shared(&shared, &timing);
+        let next_deadline =
+            state.next_deadline(snap, tokio::time::Instant::now(), current_unix_secs());
+
+        tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                break;
+            }
+            maybe_sig = signal_rx.recv() => {
+                let Some(sig) = maybe_sig else {
+                    break;
+                };
+                let snap = SchedulerSnapshot::from_shared(&shared, &timing);
+                state.on_signal(sig, snap, tokio::time::Instant::now());
+            }
+            _ = sleep_until_opt(next_deadline) => {
+                let now = tokio::time::Instant::now();
+                let snap = SchedulerSnapshot::from_shared(&shared, &timing);
+                let Some(fired_event) = state.on_deadline_fired(snap, now) else {
+                    continue;
+                };
+                let outcome = perform_sync(&shared, SyncTriggerMode::Auto).await;
+                state.on_sync_outcome(fired_event, &outcome, tokio::time::Instant::now());
+            }
+        }
+    }
 }
 
 async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcResponse {
@@ -1650,6 +2434,7 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                     .record_success(synced_at);
             }
             shared.touch_activity();
+            shared.notify_auto_sync(AutoSyncSignal::SyncSucceeded);
 
             RpcResponse::Ok {
                 message: format!("登录成功，已同步 {item_count} 条凭据（含 {key_count} 个 SSH 密钥）"),
@@ -1781,6 +2566,7 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                 (ic, kc)
             };
             shared.touch_activity();
+            shared.notify_auto_sync(AutoSyncSignal::Unlocked);
 
             RpcResponse::Ok {
                 message: format!("Windows Hello 解锁成功，已加载 {item_count} 条凭据（含 {key_count} 个 SSH 密钥）"),
@@ -1794,241 +2580,10 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
             Err(message) => RpcResponse::Error { message },
         },
 
-        RpcRequest::Sync => {
-            // Capture generations and session BEFORE awaiting the serialization lock so a
-            // queued sync cannot survive a lock, logout, account switch, or cache clear.
-            let gen_before = shared.lock_generation.load(Ordering::SeqCst);
-            let cache_gen_before = shared.cache_generation.load(Ordering::SeqCst);
-            let queued_session_id = {
-                let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                vault.session_id()
-            };
-            let _sync_guard = shared.sync_op_lock.lock().await;
-            if shared.lock_generation.load(Ordering::SeqCst) != gen_before
-                || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
-            {
-                return RpcResponse::Error {
-                    message: "同步排队期间会话或缓存状态已变更，已取消".into(),
-                };
-            }
-            let (session_id, bound_server_url, token, user_key) = {
-                let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                if queued_session_id.is_none() || vault.session_id() != queued_session_id {
-                    return RpcResponse::Error {
-                        message: "Vault 未解锁或会话已变更，请重新登录".into(),
-                    };
-                }
-                if shared.dpapi_persist_dirty.load(Ordering::SeqCst) {
-                    let cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = shared.try_persist_session_bundle_locked(&vault, &cur_cfg);
-                }
-                match (
-                    vault.session_id(),
-                    vault.session_server_url(),
-                    vault.access_token(),
-                    vault.user_key(),
-                ) {
-                    (Some(sid), Some(srv), Some(t), Some(k)) if !t.is_empty() => (
-                        sid,
-                        srv.to_string(),
-                        Zeroizing::new(t.to_string()),
-                        k.clone(),
-                    ),
-                    _ => {
-                        return RpcResponse::Error {
-                            message: "Vault 未解锁或缺少有效会话令牌，请重新登录".into(),
-                        };
-                    }
-                }
-            };
-            let record_sync_failure_if_current =
-                |message: String, relogin_required: bool| -> RpcResponse {
-                    let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                    if shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
-                        && vault.session_id() == Some(session_id)
-                    {
-                        let mut st = shared
-                            .sync_status
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        st.record_failure();
-                        return RpcResponse::SyncError {
-                            message,
-                            sync_revision: st.sync_revision,
-                            relogin_required,
-                        };
-                    }
-                    RpcResponse::Error { message }
-                };
-            // Always send bearer token strictly to the server URL that issued this session.
-            let client = match BitwardenClient::new(&bound_server_url) {
-                Ok(c) => c,
-                Err(e) => {
-                    return record_sync_failure_if_current(e.to_string(), false);
-                }
-            };
-            let sync_result = match client.fetch_encrypted_vault(&token).await {
-                Ok(v) => Ok(v),
-                Err(BitwardenError::Server { status: 401, .. }) => {
-                    // Re-verify session is still live BEFORE copying refresh_token or hitting
-                    // `/identity/connect/token`, so a Lock/Logout during the first request never
-                    // triggers an orphaned token rotation.
-                    let refresh_token = {
-                        let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                        if vault.session_id() != Some(session_id) {
-                            return RpcResponse::Error {
-                                message: "同步期间会话已锁定或变更，已取消刷新令牌".into(),
-                            };
-                        }
-                        vault
-                            .refresh_token()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|rt| Zeroizing::new(rt.to_string()))
-                    };
-                    let Some(rt) = refresh_token else {
-                        return record_sync_failure_if_current(
-                            "登录会话已过期（401），当前本地会话缺少刷新令牌，请锁定后使用主密码重新登录以启用自动续期".into(),
-                            true,
-                        );
-                    };
-                    info!("vault sync returned 401; attempting OAuth2 refresh_token exchange");
-                    let refreshed = match client.refresh_access_token(&rt).await {
-                        Ok(r) => r,
-                        Err(BitwardenError::RefreshTokenRejected { message, .. }) => {
-                            return record_sync_failure_if_current(
-                                format!(
-                                    "登录会话已过期且刷新令牌已失效，请锁定后使用主密码重新登录（{message}）"
-                                ),
-                                true,
-                            );
-                        }
-                        Err(BitwardenError::Server { status, message }) => {
-                            return record_sync_failure_if_current(
-                                format!("刷新访问令牌失败（HTTP {status}）：{message}"),
-                                false,
-                            );
-                        }
-                        Err(BitwardenError::Http(http_err)) => {
-                            return record_sync_failure_if_current(
-                                format!("刷新访问令牌时遇到临时网络错误，请稍后重试（{http_err}）"),
-                                false,
-                            );
-                        }
-                        Err(other_err) => {
-                            return record_sync_failure_if_current(
-                                format!("刷新访问令牌失败：{other_err}"),
-                                false,
-                            );
-                        }
-                    };
-                    drop(rt);
-                    // Commit rotated tokens strictly based on active `session_id` (NOT
-                    // `cache_generation` or recovery-policy toggles) so a concurrent `ClearCache`
-                    // or settings toggle can never discard a server-rotated refresh token.
-                    {
-                        let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                        let cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
-                        if !vault.update_tokens_for_session(
-                            session_id,
-                            refreshed.access_token.clone(),
-                            refreshed.refresh_token.clone(),
-                        ) {
-                            return RpcResponse::Error {
-                                message: "刷新令牌期间发生锁定或会话变更事件，已丢弃结果".into(),
-                            };
-                        }
-                        let _ = shared.try_persist_session_bundle_locked(&vault, &cur_cfg);
-                    }
-                    if shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before {
-                        return RpcResponse::Error {
-                            message: "同步期间缓存状态已变更，已保留新令牌并取消缓存写入".into(),
-                        };
-                    }
-                    match client.fetch_encrypted_vault(&refreshed.access_token).await {
-                        Ok(v) => Ok(v),
-                        Err(BitwardenError::Server { status: 401, .. }) => {
-                            return record_sync_failure_if_current(
-                                "登录会话已过期（401），刷新令牌后同步仍被拒绝，请锁定后使用主密码重新登录".into(),
-                                true,
-                            );
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                Err(e) => Err(e),
-            };
-            match sync_result {
-                Ok(encrypted_vault) => {
-                    if shared.lock_generation.load(Ordering::SeqCst) != gen_before
-                        || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
-                    {
-                        return RpcResponse::Error {
-                            message: "同步期间发生锁定或缓存变更事件，已丢弃结果".into(),
-                        };
-                    }
-                    let synced_at = current_unix_secs();
-                    let cache_json = match serialize_cached_vault(&encrypted_vault, synced_at) {
-                        Ok(j) => j,
-                        Err(e) => {
-                            let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                            if shared.lock_generation.load(Ordering::SeqCst) == gen_before
-                                && shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
-                                && vault.session_id() == Some(session_id)
-                            {
-                                shared
-                                    .sync_status
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .record_failure();
-                            }
-                            return RpcResponse::Error {
-                                message: format!("序列化同步缓存失败: {e}"),
-                            };
-                        }
-                    };
-                    let (folders, items, keys) =
-                        extract_vault_data(encrypted_vault, &user_key);
-                    let item_count = items.len();
-                    let key_count = keys.len();
-                    {
-                        let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                        if shared.lock_generation.load(Ordering::SeqCst) != gen_before
-                            || shared.cache_generation.load(Ordering::SeqCst) != cache_gen_before
-                            || vault.session_id() != Some(session_id)
-                        {
-                            return RpcResponse::Error {
-                                message: "同步期间会话或缓存状态已变更，已丢弃结果".into(),
-                            };
-                        }
-                        if let Err(e) = write_file_atomic(&shared.vault_cache_path, &cache_json) {
-                            shared
-                                .sync_status
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .record_failure();
-                            return RpcResponse::Error {
-                                message: format!("写入本地加密缓存失败，已中止同步提交: {e}"),
-                            };
-                        }
-                        if !vault.replace_vault_for_session(session_id, folders, items, keys) {
-                            return RpcResponse::Error {
-                                message: "同步期间会话已变更或锁定，已丢弃结果".into(),
-                            };
-                        }
-                        shared
-                            .sync_status
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_success(synced_at);
-                    }
-                    shared.touch_activity();
-                    RpcResponse::Ok {
-                        message: format!("同步完成，共 {item_count} 条凭据（含 {key_count} 个 SSH 密钥）"),
-                    }
-                }
-                Err(e) => record_sync_failure_if_current(e.to_string(), false),
-            }
-        }
+        RpcRequest::Sync => match perform_sync(&shared, SyncTriggerMode::Manual).await {
+            SyncOutcome::Manual(resp) => *resp,
+            _ => unreachable!("manual sync always returns SyncOutcome::Manual"),
+        },
 
         RpcRequest::ListKeys => {
             let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
@@ -2092,6 +2647,7 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
         RpcRequest::GetVaultItemForSession {
             id,
             expected_session_id,
+            touch_activity,
         } => {
             let found = {
                 let vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
@@ -2109,7 +2665,9 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
             };
             match found {
                 Some(item) => {
-                    shared.touch_activity();
+                    if touch_activity {
+                        shared.touch_activity();
+                    }
                     RpcResponse::VaultItem(item)
                 }
                 None => RpcResponse::Error {
@@ -2294,7 +2852,13 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
             // re-unlock races) AND invalidate stale disk cache if `cache_generation` + account match.
             let cache_invalidation_err: Option<String> = {
                 let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = vault.remove_item_for_account(&bound_server_url, &bound_email, &id);
+                if vault.remove_item_for_account(&bound_server_url, &bound_email, &id) {
+                    shared
+                        .sync_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_vault_content_updated();
+                }
                 let cfg_snap = shared.config.lock().unwrap_or_else(|e| e.into_inner());
                 if shared.cache_generation.load(Ordering::SeqCst) == cache_gen_before
                     && dpapi_bundle_matches_account(&bound_email, &bound_server_url, &cfg_snap)
@@ -2364,6 +2928,7 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            shared.notify_auto_sync(AutoSyncSignal::CacheOrSessionReset);
             RpcResponse::Ok {
                 message: "本地加密缓存已清除".into(),
             }
@@ -2376,6 +2941,7 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                 let mut cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
                 shared.lock_generation.fetch_add(1, Ordering::SeqCst);
                 vault.lock();
+                shared.notify_auto_sync(AutoSyncSignal::CacheOrSessionReset);
                 if shared.wrapped_key_path.exists()
                     && let Err(e) = std::fs::remove_file(&shared.wrapped_key_path)
                 {
@@ -2557,6 +3123,7 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                     shared.dpapi_persist_dirty.store(false, Ordering::SeqCst);
                 }
                 let channel_changed = cur_cfg.update_channel != config.update_channel;
+                let sync_interval_changed = cur_cfg.sync_interval != config.sync_interval;
                 *cur_cfg = config;
                 if channel_changed {
                     shared
@@ -2564,6 +3131,9 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clear_available(true);
+                }
+                if sync_interval_changed {
+                    shared.notify_auto_sync(AutoSyncSignal::ConfigChanged);
                 }
             }
 
@@ -2906,6 +3476,7 @@ mod tests {
         let vault_cache_path = dir.join("vault.cache");
         let initial_sync_at = read_cached_sync_timestamp(&vault_cache_path);
         let config = VkeyConfig::default();
+        let (auto_sync_tx, _auto_sync_rx) = mpsc::unbounded_channel();
         Arc::new(DaemonShared {
             lock_policy: Mutex::new(LockPolicy::new(config.lock_timeout, Instant::now())),
             agent_pipe_status: Mutex::new(AgentPipeStatus::Listening {
@@ -2929,9 +3500,12 @@ mod tests {
             shutdown_signaled: AtomicBool::new(false),
             sync_status: Mutex::new(SyncStatusState {
                 last_sync_at: initial_sync_at,
+                last_sync_instant: None,
                 last_sync_failed: false,
                 sync_revision: 0,
+                vault_revision: 0,
             }),
+            auto_sync_tx,
             shutdown: Notify::new(),
         })
     }
@@ -3752,6 +4326,7 @@ mod tests {
             }),
             update_state: Mutex::new(UpdateCheckState::initial()),
             staged_update: Mutex::new(None),
+            auto_sync_tx: mpsc::unbounded_channel().0,
             shutdown: Notify::new(),
         });
 
@@ -4162,6 +4737,7 @@ mod tests {
             RpcRequest::GetVaultItemForSession {
                 id: "item-1".into(),
                 expected_session_id: 42,
+                touch_activity: true,
             },
         )
         .await;
@@ -4185,6 +4761,7 @@ mod tests {
             RpcRequest::GetVaultItemForSession {
                 id: "item-1".into(),
                 expected_session_id: 99,
+                touch_activity: true,
             },
         )
         .await;
@@ -4307,6 +4884,515 @@ mod tests {
             assert!(vault.items().is_empty());
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_mock_sync_server(
+        status_code: Arc<std::sync::atomic::AtomicU16>,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        hit_notify: Arc<Notify>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let st = status_code.clone();
+                let h = hits.clone();
+                let notify = hit_notify.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let code = st.load(Ordering::SeqCst);
+                    let (status_line, body) = match code {
+                        200 => ("200 OK", r#"{"folders":[],"ciphers":[]}"#),
+                        401 => ("401 Unauthorized", r#"{"message":"token expired"}"#),
+                        _ => ("500 Internal Server Error", r#"{"message":"temporary failure"}"#),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    notify.notify_waiters();
+                });
+            }
+        });
+        (url, handle)
+    }
+
+    async fn wait_for_sync_revision(shared: &DaemonShared, min_rev: u64, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if shared.status().sync_revision >= min_rev {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for sync_revision >= {min_rev} (current={})",
+                shared.status().sync_revision
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_for_hits(
+        hits: &Arc<std::sync::atomic::AtomicUsize>,
+        hit_notify: &Arc<Notify>,
+        expected: usize,
+        timeout: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if hits.load(Ordering::SeqCst) >= expected {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for hits >= {expected} (current={})",
+                hits.load(Ordering::SeqCst)
+            );
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(20)), hit_notify.notified()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_sync_skips_when_locked_or_busy_and_does_not_touch_activity() {
+        let dir = test_temp_dir("auto-sync-core");
+        let shared = make_test_shared(&dir);
+        let status_code = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit_notify = Arc::new(Notify::new());
+        let (server_url, srv_handle) =
+            spawn_mock_sync_server(status_code.clone(), hits.clone(), hit_notify.clone()).await;
+
+        // 1. Locked vault -> AutoSkippedLocked, does not mark failure or hit network.
+        assert!(matches!(
+            perform_sync(&shared, SyncTriggerMode::Auto).await,
+            SyncOutcome::AutoSkippedLocked
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(!shared.status().last_sync_failed);
+
+        // Unlock vault with an item and configure an already-expired lock policy.
+        let sample_item = VaultItem {
+            id: "item-1".into(),
+            kind: vkey_core::VaultItemKind::Login,
+            name: "Example".into(),
+            folder_id: None,
+            favorite: false,
+            revision_date: None,
+            notes: None,
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            totp_secret: None,
+            uris: vec![],
+            password_history: vec![],
+            cardholder_name: None,
+            card_brand: None,
+            card_number: None,
+            card_exp_month: None,
+            card_exp_year: None,
+            card_code: None,
+            identity_full_name: None,
+            identity_email: None,
+            identity_phone: None,
+            identity_company: None,
+            ssh_algorithm: None,
+            ssh_fingerprint: None,
+            ssh_public_key: None,
+        };
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                101,
+                server_url.clone(),
+                "alice@example.com".into(),
+                UserSymmetricKey::from_bytes(&[7u8; 64]).unwrap(),
+                Zeroizing::new("tok-1".into()),
+                None,
+                vec![],
+                vec![sample_item.clone()],
+                vec![],
+            );
+            let mut policy = shared.lock_policy.lock().unwrap();
+            *policy = LockPolicy::new(
+                vkey_core::LockTimeout::Minutes(5),
+                Instant::now() - Duration::from_secs(600),
+            );
+        }
+
+        // 2. Passive GetVaultItemForSession (touch_activity = false) MUST NOT reset lock_policy.
+        let passive_resp = handle_rpc(
+            shared.clone(),
+            RpcRequest::GetVaultItemForSession {
+                id: "item-1".into(),
+                expected_session_id: 101,
+                touch_activity: false,
+            },
+        )
+        .await;
+        assert!(matches!(passive_resp, RpcResponse::VaultItem(ref it) if it.id == "item-1"));
+        assert!(
+            shared.lock_policy.lock().unwrap().should_lock(Instant::now()),
+            "passive UI detail refresh must not reset inactivity auto-lock timer"
+        );
+
+        // 3. Busy sync_op_lock -> AutoSkippedBusy without queuing or network call.
+        {
+            let _guard = shared.sync_op_lock.lock().await;
+            assert!(matches!(
+                perform_sync(&shared, SyncTriggerMode::Auto).await,
+                SyncOutcome::AutoSkippedBusy
+            ));
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+        }
+
+        // 4. Auto sync succeeds, updates cache & sync_revision, and MUST NOT reset lock_policy.
+        let rev_before = shared.status().sync_revision;
+        assert!(matches!(
+            perform_sync(&shared, SyncTriggerMode::Auto).await,
+            SyncOutcome::AutoSuccess
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.status().sync_revision, rev_before + 1);
+        assert!(shared.vault_cache_path.exists());
+        assert!(
+            shared.lock_policy.lock().unwrap().should_lock(Instant::now()),
+            "background auto-sync must not reset inactivity auto-lock timer"
+        );
+
+        // 5. Manual sync DOES touch activity and resets inactivity timer.
+        assert!(matches!(
+            perform_sync(&shared, SyncTriggerMode::Manual).await,
+            SyncOutcome::Manual(ref resp) if matches!(resp.as_ref(), RpcResponse::Ok { .. })
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(!shared.lock_policy.lock().unwrap().should_lock(Instant::now()));
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_sync_scheduler_state_machine_is_deterministic_across_all_transitions() {
+        let timing = AutoSyncTiming {
+            unlock_delay: Duration::from_secs(2),
+            resume_delay: Duration::from_secs(3),
+            event_cooldown: Duration::from_secs(60),
+            retry_backoffs: [Duration::from_secs(30), Duration::from_secs(120)],
+            periodic_interval_override: None,
+        };
+        let mut st = AutoSyncSchedulerState::new(timing);
+        let t0 = tokio::time::Instant::now();
+        let interval = Some(Duration::from_secs(900));
+
+        // 1. M1a: Expired persisted cache timestamp + Unlocked schedules ONLY the 2s unlock sync.
+        let snap_expired = SchedulerSnapshot {
+            interval,
+            session_id: Some(10),
+            last_sync_elapsed: None,
+            last_sync_at: Some(1_000_000),
+        };
+        st.on_signal(AutoSyncSignal::Unlocked, snap_expired, t0);
+        assert_eq!(st.next_deadline(snap_expired, t0, 2_000_000), Some(t0 + Duration::from_secs(2)));
+
+        // Firing unlock sync succeeds -> next deadline is full 900s interval (no duplicate sync).
+        let t1 = t0 + Duration::from_secs(2);
+        let fired = st.on_deadline_fired(snap_expired, t1).unwrap();
+        assert_eq!(fired, Some(PendingEventKind::Unlock));
+        st.on_sync_outcome(fired, &SyncOutcome::AutoSuccess, t1);
+        let snap_fresh = SchedulerSnapshot {
+            interval,
+            session_id: Some(10),
+            last_sync_elapsed: Some(Duration::ZERO),
+            last_sync_at: Some(2_000_002),
+        };
+        assert_eq!(
+            st.next_deadline(snap_fresh, t1, 2_000_002),
+            Some(t1 + Duration::from_secs(900))
+        );
+
+        // 2. M2a + M2b: Event failure establishes 30s backoff, clamping an almost-due periodic
+        //    deadline (1s remaining), then 120s second backoff, then exhausts back to periodic.
+        let t2 = t1 + Duration::from_secs(899);
+        let snap_almost_due = SchedulerSnapshot {
+            interval,
+            session_id: Some(10),
+            last_sync_elapsed: Some(Duration::from_secs(899)),
+            last_sync_at: Some(2_000_002),
+        };
+        st.on_signal(AutoSyncSignal::SystemResumed, snap_almost_due, t2);
+        // Periodic (t2 + 1s) fires before Resume (t2 + 3s) -> simulate periodic transient error (M1b).
+        let t3 = t2 + Duration::from_secs(1);
+        let snap_due = SchedulerSnapshot {
+            interval,
+            session_id: Some(10),
+            last_sync_elapsed: Some(Duration::from_secs(900)),
+            last_sync_at: Some(2_000_002),
+        };
+        let fired_periodic = st.on_deadline_fired(snap_due, t3).unwrap();
+        assert_eq!(fired_periodic, None);
+        st.on_sync_outcome(fired_periodic, &SyncOutcome::AutoTransientError, t3);
+        // Pending Resume event MUST be deferred to at least t3 + 30s (cannot fire 2s later!).
+        assert_eq!(
+            st.next_deadline(snap_due, t3, 2_000_902),
+            Some(t3 + Duration::from_secs(30))
+        );
+
+        // M2c: ConfigChanged (e.g. switching to 5m interval) MUST NOT clear backoff or attempt anchor.
+        let snap_5m = SchedulerSnapshot {
+            interval: Some(Duration::from_secs(300)),
+            session_id: Some(10),
+            last_sync_elapsed: Some(Duration::from_secs(900)),
+            last_sync_at: Some(2_000_002),
+        };
+        st.on_signal(AutoSyncSignal::ConfigChanged, snap_5m, t3 + Duration::from_secs(5));
+        assert_eq!(
+            st.next_deadline(snap_5m, t3 + Duration::from_secs(5), 2_000_907),
+            Some(t3 + Duration::from_secs(30))
+        );
+
+        // Advance to t4 = t3 + 30s: deferred Resume event fires and fails -> 1st retry at +30s.
+        let t4 = t3 + Duration::from_secs(30);
+        let fired_ev1 = st.on_deadline_fired(snap_5m, t4).unwrap();
+        assert_eq!(fired_ev1, Some(PendingEventKind::Resume));
+        st.on_sync_outcome(fired_ev1, &SyncOutcome::AutoTransientError, t4);
+        assert_eq!(st.next_deadline(snap_5m, t4, 2_000_932), Some(t4 + Duration::from_secs(30)));
+
+        // Advance to t5 = t4 + 30s: 1st retry fails -> 2nd retry at +120s.
+        let t5 = t4 + Duration::from_secs(30);
+        let fired_r1 = st.on_deadline_fired(snap_5m, t5).unwrap();
+        assert_eq!(fired_r1, Some(PendingEventKind::Retry));
+        st.on_sync_outcome(fired_r1, &SyncOutcome::AutoTransientError, t5);
+        assert_eq!(st.next_deadline(snap_5m, t5, 2_000_962), Some(t5 + Duration::from_secs(120)));
+
+        // Advance to t6 = t5 + 120s: 2nd retry fails (exhausted) -> returns to full 300s period
+        // with a 30s unified backoff floor.
+        let t6 = t5 + Duration::from_secs(120);
+        let fired_r2 = st.on_deadline_fired(snap_5m, t6).unwrap();
+        assert_eq!(fired_r2, Some(PendingEventKind::Retry));
+        st.on_sync_outcome(fired_r2, &SyncOutcome::AutoTransientError, t6);
+        assert_eq!(st.next_deadline(snap_5m, t6, 2_001_082), Some(t6 + Duration::from_secs(300)));
+
+        // M2 (round 3): Toggling Disabled -> Enabled during active backoff MUST preserve
+        // retry_not_before so SystemResumed cannot bypass the remaining 30s backoff floor.
+        let snap_disabled_s10 = SchedulerSnapshot {
+            interval: None,
+            ..snap_5m
+        };
+        st.on_signal(AutoSyncSignal::ConfigChanged, snap_disabled_s10, t6 + Duration::from_secs(5));
+        assert_eq!(st.next_deadline(snap_disabled_s10, t6 + Duration::from_secs(5), 2_001_087), None);
+        st.on_signal(AutoSyncSignal::ConfigChanged, snap_5m, t6 + Duration::from_secs(6));
+        st.on_signal(AutoSyncSignal::SystemResumed, snap_5m, t6 + Duration::from_secs(6));
+        assert_eq!(
+            st.next_deadline(snap_5m, t6 + Duration::from_secs(6), 2_001_088),
+            Some(t6 + Duration::from_secs(30))
+        );
+
+        // 3. M3: SyncSucceeded cancels any pending retry immediately.
+        st.on_signal(AutoSyncSignal::SystemResumed, snap_5m, t6 + Duration::from_secs(40));
+        assert!(st.pending_event.is_some());
+        st.on_signal(AutoSyncSignal::SyncSucceeded, snap_5m, t6 + Duration::from_secs(41));
+        assert!(st.pending_event.is_none());
+        assert_eq!(st.retry_attempt, 0);
+        assert!(st.retry_not_before.is_none());
+
+        // 4. M4: 401 halt persists across CacheOrSessionReset & ConfigChanged on the same session,
+        //    and clears on a new session Unlocked.
+        st.on_sync_outcome(None, &SyncOutcome::AutoAuthRequired { session_id: 10 }, t6 + Duration::from_secs(50));
+        assert_eq!(st.next_deadline(snap_5m, t6 + Duration::from_secs(50), 2_001_132), None);
+        st.on_signal(AutoSyncSignal::CacheOrSessionReset, snap_5m, t6 + Duration::from_secs(51));
+        st.on_signal(AutoSyncSignal::ConfigChanged, snap_5m, t6 + Duration::from_secs(52));
+        assert_eq!(st.next_deadline(snap_5m, t6 + Duration::from_secs(52), 2_001_134), None);
+
+        let snap_new_session = SchedulerSnapshot {
+            interval: Some(Duration::from_secs(300)),
+            session_id: Some(11),
+            last_sync_elapsed: None,
+            last_sync_at: None,
+        };
+        let t7 = t6 + Duration::from_secs(60);
+        st.on_signal(AutoSyncSignal::Unlocked, snap_new_session, t7);
+        assert_eq!(
+            st.next_deadline(snap_new_session, t7, 2_001_142),
+            Some(t7 + Duration::from_secs(2))
+        );
+
+        // 5. Disabled interval produces None deadline and clears pending events.
+        let snap_disabled = SchedulerSnapshot {
+            interval: None,
+            session_id: Some(11),
+            last_sync_elapsed: None,
+            last_sync_at: None,
+        };
+        st.on_signal(AutoSyncSignal::ConfigChanged, snap_disabled, t7 + Duration::from_secs(1));
+        assert_eq!(st.next_deadline(snap_disabled, t7 + Duration::from_secs(1), 2_001_143), None);
+        assert!(st.pending_event.is_none());
+    }
+
+    #[tokio::test]
+    async fn in_flight_401_during_clear_cache_still_returns_auth_required() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = test_temp_dir("in-flight-401-clear-cache");
+        let shared = make_test_shared(&dir);
+        let req_received = Arc::new(Notify::new());
+        let allow_reply = Arc::new(Notify::new());
+        let req_received_srv = req_received.clone();
+        let allow_reply_srv = allow_reply.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let srv_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                req_received_srv.notify_one();
+                allow_reply_srv.notified().await;
+                let body = r#"{"message":"unauthorized"}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                303,
+                server_url,
+                "alice@example.com".into(),
+                UserSymmetricKey::from_bytes(&[3u8; 64]).unwrap(),
+                Zeroizing::new("expired-tok".into()),
+                None,
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+
+        let shared_sync = shared.clone();
+        let sync_task = tokio::spawn(async move {
+            perform_sync(&shared_sync, SyncTriggerMode::Auto).await
+        });
+
+        // Wait until the HTTP 401 request is in flight, then ClearCache bumps cache_generation.
+        tokio::time::timeout(Duration::from_secs(5), req_received.notified())
+            .await
+            .expect("timed out waiting for mock server to receive sync request");
+        let clear_resp = handle_rpc(shared.clone(), RpcRequest::ClearCache).await;
+        assert!(matches!(clear_resp, RpcResponse::Ok { .. }));
+        allow_reply.notify_one();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), sync_task)
+            .await
+            .expect("timed out waiting for in-flight auto-sync task to complete")
+            .unwrap();
+        assert!(
+            matches!(outcome, SyncOutcome::AutoAuthRequired { session_id: 303 }),
+            "in-flight 401 during ClearCache must still halt the same session"
+        );
+        // ClearCache status must not be dirtied by the superseded cache_generation failure.
+        assert!(!shared.status().last_sync_failed);
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_sync_scheduler_end_to_end_drives_unlocked_sync_and_clean_shutdown() {
+        let dir = test_temp_dir("auto-sync-scheduler-e2e");
+        let (auto_sync_tx, auto_sync_rx) = mpsc::unbounded_channel();
+        let config_path = dir.join("config.json");
+        let wrapped_key_path = dir.join("wrapped.dpapi");
+        let vault_cache_path = dir.join("vault.cache");
+        let status_code = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit_notify = Arc::new(Notify::new());
+        let (server_url, srv_handle) =
+            spawn_mock_sync_server(status_code.clone(), hits.clone(), hit_notify.clone()).await;
+
+        let shared = Arc::new(DaemonShared {
+            lock_policy: Mutex::new(LockPolicy::new(
+                vkey_core::LockTimeout::Never,
+                Instant::now(),
+            )),
+            agent_pipe_status: Mutex::new(AgentPipeStatus::Listening {
+                pipe_name: "test".into(),
+            }),
+            update_state: Mutex::new(UpdateCheckState::initial()),
+            staged_update: Mutex::new(None),
+            config: Mutex::new(VkeyConfig {
+                server_url: server_url.clone(),
+                email: "alice@example.com".into(),
+                sync_interval: vkey_core::SyncInterval::Minutes(15),
+                ..VkeyConfig::default()
+            }),
+            config_path,
+            wrapped_key_path,
+            vault_cache_path,
+            ipc_token: Zeroizing::new("test-token".into()),
+            vault: Arc::new(Mutex::new(VaultState::Locked)),
+            lock_generation: AtomicU64::new(0),
+            cache_generation: AtomicU64::new(0),
+            dpapi_persist_dirty: AtomicBool::new(false),
+            sync_op_lock: tokio::sync::Mutex::new(()),
+            settings_op_lock: tokio::sync::Mutex::new(()),
+            update_op_lock: tokio::sync::Mutex::new(()),
+            update_committed: AtomicBool::new(false),
+            shutdown_signaled: AtomicBool::new(false),
+            sync_status: Mutex::new(SyncStatusState::default()),
+            auto_sync_tx,
+            shutdown: Notify::new(),
+        });
+
+        let timing = AutoSyncTiming {
+            unlock_delay: Duration::from_millis(10),
+            resume_delay: Duration::from_millis(10),
+            event_cooldown: Duration::from_secs(60),
+            retry_backoffs: [Duration::from_secs(30), Duration::from_secs(120)],
+            periodic_interval_override: Some(Duration::from_secs(60)),
+        };
+        let sched_handle = tokio::spawn(run_auto_sync_scheduler(
+            shared.clone(),
+            auto_sync_rx,
+            timing,
+        ));
+
+        {
+            let mut vault = shared.vault.lock().unwrap();
+            vault.unlock(
+                201,
+                server_url,
+                "alice@example.com".into(),
+                UserSymmetricKey::from_bytes(&[9u8; 64]).unwrap(),
+                Zeroizing::new("tok-a".into()),
+                None,
+                vec![],
+                vec![],
+                vec![],
+            );
+        }
+        shared.notify_auto_sync(AutoSyncSignal::Unlocked);
+        wait_for_hits(&hits, &hit_notify, 1, Duration::from_secs(2)).await;
+        wait_for_sync_revision(&shared, 1, Duration::from_secs(2)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(shared.vault_cache_path.exists());
+
+        shared.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(2), sched_handle)
+            .await
+            .expect("scheduler did not shut down in time")
+            .unwrap();
+        srv_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,10 +1,12 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-/// System power / session events that trigger vault auto-locking.
+/// System power / session events that trigger vault auto-locking or background sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemEvent {
     SessionLock,
+    SessionUnlock,
     Suspend,
+    Resume,
 }
 
 static HIDDEN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -46,9 +48,10 @@ mod win_impl {
         NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PBT_APMSUSPEND,
-        RegisterClassW, TranslateMessage, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW, WTS_SESSION_LOCK,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG,
+        PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, RegisterClassW, TranslateMessage,
+        WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
     use windows::core::w;
 
@@ -66,9 +69,19 @@ mod win_impl {
                     cb(SystemEvent::SessionLock);
                 }
             }
+            WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_UNLOCK => {
+                if let Some(cb) = CALLBACK.get() {
+                    cb(SystemEvent::SessionUnlock);
+                }
+            }
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => {
                 if let Some(cb) = CALLBACK.get() {
                     cb(SystemEvent::Suspend);
+                }
+            }
+            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
+                if let Some(cb) = CALLBACK.get() {
+                    cb(SystemEvent::Resume);
                 }
             }
             _ => {}

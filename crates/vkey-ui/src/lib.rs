@@ -532,11 +532,16 @@ pub struct UiState {
     pub(crate) last_sync_error: bool,
     /// Last `DaemonStatus::sync_revision` observed from daemon (used to clear stale UI errors after tray sync).
     pub(crate) last_seen_sync_revision: u64,
+    /// Last `DaemonStatus::vault_revision` observed from daemon (tracks committed vault content changes
+    /// even if a subsequent sync attempt fails before the next UI poll).
+    pub(crate) last_seen_vault_revision: u64,
     /// `last_seen_sync_revision` captured when the current UI sync started, so a stale failure
     /// cannot overwrite a newer daemon sync revision (e.g. from tray sync).
     pub(crate) pending_sync_base_revision: u64,
     /// Tracks rendered sync pill state so the watchdog only marks dirty when visible state changes.
     pub(crate) last_sync_display_key: Option<SyncPillDisplayKey>,
+    /// Deferred vault reload flag set when a background sync completes while `edit_draft` is active.
+    pub(crate) pending_vault_reload: bool,
     /// Non-empty while a background RPC (Argon2id login, Windows Hello, Sync, Update) is in flight.
     pub(crate) busy_label: Option<&'static str>,
     pub(crate) busy_kind: Option<AsyncRpcKind>,
@@ -622,8 +627,10 @@ impl Default for UiState {
             last_observed_update_state: None,
             last_sync_error: false,
             last_seen_sync_revision: 0,
+            last_seen_vault_revision: 0,
             pending_sync_base_revision: 0,
             last_sync_display_key: None,
+            pending_vault_reload: false,
             busy_label: None,
             busy_kind: None,
             bg_status_in_flight: false,
@@ -750,11 +757,26 @@ impl UiState {
         self.stale_edit_sink.clear();
     }
 
+    pub(crate) fn dismiss_edit(&mut self) {
+        self.cancel_edit();
+        if self.pending_vault_reload && self.active_session_id.is_some() {
+            self.pending_vault_reload = false;
+            let _ = self.reload_vault_items();
+        }
+    }
+
     pub(crate) fn start_edit_selected(&mut self) {
         if self.busy_label.is_some() || self.is_update_handoff_active() {
             return;
         }
-        if !self.verify_active_session() {
+        let Some((expected_id, expected_rev)) = self
+            .selected_detail
+            .as_ref()
+            .map(|d| (d.id.clone(), d.revision_date.clone()))
+        else {
+            return;
+        };
+        if !self.verify_active_session_for_item(&expected_id, expected_rev.as_deref()) {
             return;
         }
         let Some(session_id) = self.active_session_id else {
@@ -1124,6 +1146,9 @@ impl UiState {
     }
 
     pub(crate) fn apply_daemon_status(&mut self, st: DaemonStatus) {
+        if self.status.is_none() || st.vault_revision != self.last_seen_vault_revision {
+            self.last_seen_vault_revision = st.vault_revision;
+        }
         if self.status.is_none() || st.sync_revision != self.last_seen_sync_revision {
             self.last_seen_sync_revision = st.sync_revision;
             self.last_sync_error = st.last_sync_failed;
@@ -1406,30 +1431,43 @@ impl UiState {
         self.confirm_logout = false;
         self.last_sync_error = false;
         self.last_seen_sync_revision = 0;
+        self.last_seen_vault_revision = 0;
         self.pending_sync_base_revision = 0;
         self.last_sync_display_key = None;
+        self.pending_vault_reload = false;
         self.vault_view_cleared_for_update = false;
         self.clear_sensitive_inputs();
         self.navigate_to(Screen::Unlock);
     }
 
     pub(crate) fn reload_vault_items(&mut self) -> bool {
+        self.reload_vault_items_with_activity(true)
+    }
+
+    pub(crate) fn reload_vault_items_with_activity(&mut self, touch_activity: bool) -> bool {
         let Some(expected_session_id) = self.active_session_id else {
             self.wipe_vault_view();
             return false;
         };
+        if self.edit_draft.is_some() {
+            // Never clear `selected_detail` or overwrite items while an edit draft is open;
+            // keep `pending_vault_reload` set so the view reloads cleanly once editing ends.
+            self.pending_vault_reload = true;
+            return true;
+        }
         match self.rpc(RpcRequest::ListVaultForSession {
             expected_session_id,
         }) {
             Ok(RpcResponse::Vault { folders, items }) => {
                 self.folders = folders;
                 self.items = items;
+                self.pending_vault_reload = false;
                 self.vault_view_cleared_for_update = false;
                 self.selected_detail = None;
                 self.detail_password_revealed = false;
                 self.revealed_history_indices.clear();
                 self.ensure_valid_filter();
-                self.ensure_valid_selection()
+                self.ensure_valid_selection_with_activity(touch_activity)
             }
             Ok(RpcResponse::Error { message }) | Err(message) => {
                 self.wipe_vault_view();
@@ -1453,12 +1491,18 @@ impl UiState {
                 if st.unlocked && st.session_id.is_some() && st.session_id == self.active_session_id =>
             {
                 let external_sync_succeeded = self.status.is_some()
-                    && st.sync_revision != self.last_seen_sync_revision
-                    && !st.last_sync_failed
-                    && st.last_sync_at.is_some();
+                    && (st.vault_revision != self.last_seen_vault_revision
+                        || (st.vault_revision == 0
+                            && st.sync_revision != self.last_seen_sync_revision
+                            && !st.last_sync_failed
+                            && st.last_sync_at.is_some()));
                 self.apply_daemon_status(st);
-                let ok = if external_sync_succeeded {
-                    self.reload_vault_items()
+                if external_sync_succeeded {
+                    self.pending_vault_reload = true;
+                }
+                let ok = if self.pending_vault_reload && self.edit_draft.is_none() {
+                    self.pending_vault_reload = false;
+                    self.reload_vault_items_with_activity(false)
                 } else {
                     true
                 };
@@ -1484,6 +1528,39 @@ impl UiState {
                 false
             }
         }
+    }
+
+    /// Verifies the active session AND ensures the currently selected item & detail still match
+    /// `expected_item_id` and `expected_revision_date` after any passive external-sync reload,
+    /// preventing copy/reveal/edit actions from silently operating on a different credential or
+    /// shifted index (e.g. password history / URIs) if the item changed remotely.
+    pub(crate) fn verify_active_session_for_item(
+        &mut self,
+        expected_item_id: &str,
+        expected_revision_date: Option<&str>,
+    ) -> bool {
+        let prev_sync_rev = self.last_seen_sync_revision;
+        let prev_vault_rev = self.last_seen_vault_revision;
+        if !self.verify_active_session() {
+            return false;
+        }
+        let vault_changed = self.last_seen_vault_revision != prev_vault_rev
+            || (self.last_seen_vault_revision == 0
+                && self.last_seen_sync_revision != prev_sync_rev
+                && self
+                    .status
+                    .as_ref()
+                    .is_some_and(|st| !st.last_sync_failed && st.last_sync_at.is_some()));
+        let still_same = self.selected_item_id.as_deref() == Some(expected_item_id)
+            && self.selected_detail.as_ref().is_some_and(|d| {
+                d.id == expected_item_id
+                    && d.revision_date.as_deref() == expected_revision_date
+                    && !(expected_revision_date.is_none() && vault_changed)
+            });
+        if !still_same {
+            self.banner = Some((true, "该凭据已被其他客户端删除或变更，操作已取消".into()));
+        }
+        still_same
     }
 
     fn refresh_preserving_active_session(&mut self, reload_items: bool) {
@@ -1611,6 +1688,10 @@ impl UiState {
     }
 
     pub(crate) fn ensure_valid_selection(&mut self) -> bool {
+        self.ensure_valid_selection_with_activity(true)
+    }
+
+    pub(crate) fn ensure_valid_selection_with_activity(&mut self, touch_activity: bool) -> bool {
         let visible_ids: Vec<String> = self
             .filtered_items()
             .into_iter()
@@ -1620,6 +1701,18 @@ impl UiState {
             .selected_item_id
             .as_ref()
             .is_some_and(|id| visible_ids.contains(id));
+        if valid && self.edit_draft.is_some() {
+            // Current edited item still matches the active search/filter: preserve unsaved draft
+            // and keep `pending_vault_reload` deferred until the user finishes or leaves edit mode.
+            return true;
+        }
+        if self.pending_vault_reload && self.active_session_id.is_some() {
+            // Current edited item is no longer visible (or not editing): consume deferred reload
+            // BEFORE selecting from potentially stale items so we never request a deleted item.
+            self.pending_vault_reload = false;
+            self.cancel_edit();
+            return self.reload_vault_items_with_activity(touch_activity);
+        }
         if !valid {
             self.selected_item_id = visible_ids.into_iter().next();
             self.selected_detail = None;
@@ -1630,7 +1723,7 @@ impl UiState {
             self.password_history_open = false;
             self.revealed_history_indices.clear();
         }
-        self.load_selected_detail()
+        self.load_selected_detail_with_activity(touch_activity)
     }
 
     pub(crate) fn select_item(&mut self, id: String) {
@@ -1643,10 +1736,21 @@ impl UiState {
         self.password_history_open = false;
         self.revealed_history_indices.clear();
         self.sort_dropdown_open = false;
-        self.load_selected_detail();
+        if self.pending_vault_reload && self.active_session_id.is_some() {
+            // Flush deferred reload BEFORE fetching the clicked item's detail so clicking an item
+            // that was deleted remotely during an active edit never triggers a fail-closed wipe.
+            self.pending_vault_reload = false;
+            let _ = self.reload_vault_items_with_activity(true);
+        } else {
+            self.load_selected_detail();
+        }
     }
 
     pub(crate) fn load_selected_detail(&mut self) -> bool {
+        self.load_selected_detail_with_activity(true)
+    }
+
+    pub(crate) fn load_selected_detail_with_activity(&mut self, touch_activity: bool) -> bool {
         let Some(id) = self.selected_item_id.clone() else {
             self.selected_detail = None;
             return true;
@@ -1664,6 +1768,7 @@ impl UiState {
         match self.rpc(RpcRequest::GetVaultItemForSession {
             id,
             expected_session_id,
+            touch_activity,
         }) {
             Ok(RpcResponse::VaultItem(item)) => {
                 self.selected_detail = Some(item);
@@ -2524,7 +2629,7 @@ pub(crate) fn handle_global_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> 
                     return true;
                 }
                 if s.edit_draft.is_some() {
-                    s.cancel_edit();
+                    s.dismiss_edit();
                     return true;
                 }
                 if !s.search_input.text.is_empty() {
@@ -2692,8 +2797,10 @@ mod tests {
             last_observed_update_state: None,
             last_sync_error: false,
             last_seen_sync_revision: 0,
+            last_seen_vault_revision: 0,
             pending_sync_base_revision: 0,
             last_sync_display_key: None,
+            pending_vault_reload: false,
             busy_label: None,
             busy_kind: None,
             bg_status_in_flight: false,
@@ -3159,6 +3266,7 @@ mod tests {
             last_sync_at: Some(1_700_000_000),
             last_sync_failed: false,
             sync_revision: 1,
+            vault_revision: 0,
             agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             },
@@ -3257,6 +3365,7 @@ mod tests {
             last_sync_at: None,
             last_sync_failed: false,
             sync_revision: 0,
+            vault_revision: 0,
             // Even when SSH pipe has a conflict, sync pill must stay dedicated to sync state.
             agent_pipe: vkey_ipc::AgentPipeStatus::Conflict {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
@@ -3614,6 +3723,7 @@ mod tests {
                         last_sync_at: Some(synced_ts),
                         last_sync_failed: false,
                         sync_revision: 5,
+                        vault_revision: 0,
                         agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                             pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
                         },
@@ -3825,6 +3935,7 @@ mod tests {
             last_sync_at: None,
             last_sync_failed: false,
             sync_revision: 0,
+            vault_revision: 0,
             agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             },
@@ -3879,6 +3990,7 @@ mod tests {
             last_sync_at: None,
             last_sync_failed: false,
             sync_revision: 0,
+            vault_revision: 0,
             agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             },
@@ -3939,6 +4051,7 @@ mod tests {
             last_sync_at: None,
             last_sync_failed: false,
             sync_revision: 0,
+            vault_revision: 0,
             agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             },
@@ -4019,6 +4132,7 @@ mod tests {
             last_sync_at: None,
             last_sync_failed: false,
             sync_revision: 0,
+            vault_revision: 0,
             agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             },
@@ -4116,6 +4230,7 @@ mod tests {
             last_sync_at: Some(1_700_000_000),
             last_sync_failed: false,
             sync_revision: 1,
+            vault_revision: 0,
             agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             },
@@ -4203,6 +4318,7 @@ mod tests {
             last_sync_at: None,
             last_sync_failed: false,
             sync_revision: 0,
+            vault_revision: 0,
             agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             },
@@ -4419,6 +4535,7 @@ mod tests {
             last_sync_at: Some(1_700_000_000),
             last_sync_failed: false,
             sync_revision: 1,
+            vault_revision: 0,
             agent_pipe: vkey_ipc::AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             },
@@ -6429,5 +6546,330 @@ mod tests {
         });
         assert_eq!(st.screen, Screen::Unlock);
         assert!(st.update_up_to_date.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_sync_defers_reload_during_edit_and_flushes_on_dismiss() {
+        let mut st = sample_state(Screen::Vault);
+        let original_item = st.selected_detail.clone().unwrap();
+        let mut updated_item = original_item.clone();
+        updated_item.name = "Updated Remote Name".into();
+        let updated_summary = updated_item.summary();
+
+        let list_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let list_calls_srv = list_calls.clone();
+        let updated_summary_srv = updated_summary.clone();
+        let updated_item_srv = updated_item.clone();
+
+        let srv = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => {
+                let mut dst = make_test_daemon_status(true, Some(1), UI_VERSION, None, false);
+                dst.sync_revision = 2;
+                dst.last_sync_at = Some(1_700_000_999);
+                RpcResponse::Status(dst)
+            }
+            RpcRequest::ListVaultForSession { .. } => {
+                list_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                RpcResponse::Vault {
+                    folders: vec![],
+                    items: vec![updated_summary_srv.clone()],
+                }
+            }
+            RpcRequest::GetVaultItemForSession { .. } => {
+                RpcResponse::VaultItem(updated_item_srv.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+
+        st.ctl_pipe = Some(srv.sock_path.clone());
+        st.ipc_token_path = srv.token_path.clone();
+        st.active_session_id = Some(1);
+        let mut initial_status = make_test_daemon_status(true, Some(1), UI_VERSION, None, false);
+        initial_status.sync_revision = 1;
+        initial_status.last_sync_at = Some(1_700_000_100);
+        st.status = Some(initial_status);
+        st.last_seen_sync_revision = 1;
+
+        // Open edit draft and mutate its name field.
+        let mut draft = VaultEditDraft::from_item(1, &original_item);
+        draft.name.text = "Unsaved User Edit".into();
+        st.edit_draft = Some(draft);
+
+        // Background sync completion during active edit must NOT discard draft or reload yet.
+        assert!(st.verify_active_session());
+        assert!(st.pending_vault_reload);
+        assert_eq!(list_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            st.edit_draft.as_ref().map(|d| d.name.text.as_str()),
+            Some("Unsaved User Edit")
+        );
+        assert_eq!(st.last_seen_sync_revision, 2);
+
+        // Dismissing edit flushes the deferred vault reload immediately.
+        st.dismiss_edit();
+        assert!(st.edit_draft.is_none());
+        assert!(!st.pending_vault_reload);
+        assert_eq!(list_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(st.items[0].name, "Updated Remote Name");
+        assert_eq!(
+            st.selected_detail.as_ref().map(|d| d.name.as_str()),
+            Some("Updated Remote Name")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passive_external_sync_reload_sets_touch_activity_false_and_select_item_handles_remote_delete() {
+        // 1. Passive reload on external sync sends `touch_activity = false` (H1).
+        let mut st = sample_state(Screen::Vault);
+        let original_item = st.selected_detail.clone().unwrap();
+        let original_summary = original_item.summary();
+        let observed_touch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let observed_touch_srv = observed_touch.clone();
+        let summary_srv = original_summary.clone();
+        let item_srv = original_item.clone();
+
+        let srv = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => {
+                let mut dst = make_test_daemon_status(true, Some(1), UI_VERSION, None, false);
+                dst.sync_revision = 2;
+                dst.last_sync_at = Some(1_700_000_500);
+                RpcResponse::Status(dst)
+            }
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: vec![summary_srv.clone()],
+            },
+            RpcRequest::GetVaultItemForSession { touch_activity, .. } => {
+                observed_touch_srv.store(touch_activity, std::sync::atomic::Ordering::SeqCst);
+                RpcResponse::VaultItem(item_srv.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+
+        st.ctl_pipe = Some(srv.sock_path.clone());
+        st.ipc_token_path = srv.token_path.clone();
+        st.active_session_id = Some(1);
+        let mut init_st = make_test_daemon_status(true, Some(1), UI_VERSION, None, false);
+        init_st.sync_revision = 1;
+        init_st.last_sync_at = Some(1_700_000_100);
+        st.status = Some(init_st);
+        st.last_seen_sync_revision = 1;
+
+        assert!(st.verify_active_session());
+        assert!(
+            !observed_touch.load(std::sync::atomic::Ordering::SeqCst),
+            "passive external sync reload must send touch_activity = false"
+        );
+
+        // 2. Clicking a remotely deleted item while pending_vault_reload is set flushes reload
+        //    instead of requesting the deleted ID and wiping the UI (M5).
+        let mut deleted_item = original_item.clone();
+        deleted_item.id = "deleted-remote-item".into();
+        deleted_item.name = "Soon Deleted".into();
+        st.items.push(deleted_item.summary());
+        st.edit_draft = Some(VaultEditDraft::from_item(1, &original_item));
+        st.pending_vault_reload = true;
+
+        let item_srv2 = original_item.clone();
+        let summary_srv2 = original_summary.clone();
+        let srv2 = MockCtlServer::start(2, move |req| match req {
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: vec![summary_srv2.clone()],
+            },
+            RpcRequest::GetVaultItemForSession {
+                id,
+                touch_activity,
+                ..
+            } => {
+                assert_ne!(id, "deleted-remote-item", "must not request deleted item");
+                assert!(touch_activity, "explicit user item selection touches activity");
+                RpcResponse::VaultItem(item_srv2.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st.ctl_pipe = Some(srv2.sock_path.clone());
+        st.ipc_token_path = srv2.token_path.clone();
+
+        st.select_item("deleted-remote-item".into());
+        assert_eq!(st.screen, Screen::Vault);
+        assert!(!st.pending_vault_reload);
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.selected_item_id.as_deref(), Some(original_item.id.as_str()));
+
+        // 3a. Search/filter change while edited item STILL matches must preserve unsaved draft
+        //     and keep pending_vault_reload deferred (M3).
+        let mut draft_keep = VaultEditDraft::from_item(1, &original_item);
+        draft_keep.name.text = "Keep Unsaved Draft".into();
+        st.edit_draft = Some(draft_keep);
+        st.pending_vault_reload = true;
+        st.filter = VaultFilter::All;
+        assert!(st.ensure_valid_selection());
+        assert!(st.pending_vault_reload);
+        assert_eq!(
+            st.edit_draft.as_ref().map(|d| d.name.text.as_str()),
+            Some("Keep Unsaved Draft")
+        );
+
+        // 3b. Filter change that excludes the currently edited item flushes deferred reload
+        //     before selecting a replacement item (no wipe on remotely deleted item).
+        let mut deleted_card = deleted_item.clone();
+        deleted_card.kind = VaultItemKind::Card;
+        st.items.push(deleted_card.summary());
+        st.filter = VaultFilter::Kind(VaultItemKind::Card);
+        let mut card_item = original_item.clone();
+        card_item.id = "card-live-1".into();
+        card_item.kind = VaultItemKind::Card;
+        card_item.name = "Live Card".into();
+        let card_summary = card_item.summary();
+        let card_item_srv = card_item.clone();
+        let card_summary_srv = card_summary.clone();
+        let srv3 = MockCtlServer::start(2, move |req| match req {
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: vec![original_summary.clone(), card_summary_srv.clone()],
+            },
+            RpcRequest::GetVaultItemForSession { id, .. } => {
+                assert_eq!(id, "card-live-1", "must not request remotely deleted card");
+                RpcResponse::VaultItem(card_item_srv.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st.ctl_pipe = Some(srv3.sock_path.clone());
+        st.ipc_token_path = srv3.token_path.clone();
+
+        assert!(st.ensure_valid_selection());
+        assert_eq!(st.screen, Screen::Vault);
+        assert!(!st.pending_vault_reload);
+        assert!(st.edit_draft.is_none());
+        assert_eq!(st.selected_item_id.as_deref(), Some("card-live-1"));
+        st.filter = VaultFilter::All;
+        st.selected_item_id = Some(original_item.id.clone());
+        st.selected_detail = Some(original_item.clone());
+
+        // 4a. verify_active_session_for_item aborts if the SAME item's revision_date changed
+        //     remotely (e.g. password history or URIs shifted) (M1).
+        let mut revised_same_item = original_item.clone();
+        revised_same_item.revision_date = Some("2027-01-01T12:00:00Z".into());
+        let revised_summary = revised_same_item.summary();
+        let srv4a = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => {
+                let mut dst = make_test_daemon_status(true, Some(1), UI_VERSION, None, false);
+                dst.sync_revision = 3;
+                dst.last_sync_at = Some(1_700_000_800);
+                RpcResponse::Status(dst)
+            }
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: vec![revised_summary.clone()],
+            },
+            RpcRequest::GetVaultItemForSession { id, .. } => {
+                assert_eq!(id, revised_same_item.id);
+                RpcResponse::VaultItem(revised_same_item.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st.ctl_pipe = Some(srv4a.sock_path.clone());
+        st.ipc_token_path = srv4a.token_path.clone();
+        let original_id = original_item.id.clone();
+        let original_rev = original_item.revision_date.clone();
+
+        assert!(
+            !st.verify_active_session_for_item(&original_id, original_rev.as_deref()),
+            "must reject action when same item's revision_date changed during sync"
+        );
+        assert!(
+            st.banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg.contains("操作已取消"))
+        );
+
+        // 4b. verify_active_session_for_item aborts if background sync deleted the target item
+        //     and shifted selection to a different item (H1).
+        let mut other_item = original_item.clone();
+        other_item.id = "item-b".into();
+        other_item.name = "Item B".into();
+        let other_summary = other_item.summary();
+
+        let other_item_srv = other_item.clone();
+        let srv4b = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => {
+                let mut dst = make_test_daemon_status(true, Some(1), UI_VERSION, None, false);
+                dst.sync_revision = 4;
+                dst.last_sync_at = Some(1_700_000_999);
+                RpcResponse::Status(dst)
+            }
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: vec![other_summary.clone()],
+            },
+            RpcRequest::GetVaultItemForSession { id, .. } => {
+                assert_eq!(id, "item-b");
+                RpcResponse::VaultItem(other_item_srv.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st.ctl_pipe = Some(srv4b.sock_path.clone());
+        st.ipc_token_path = srv4b.token_path.clone();
+        st.banner = None;
+
+        assert!(
+            !st.verify_active_session_for_item(&original_id, Some("2027-01-01T12:00:00Z")),
+            "must reject action when background sync deleted original item and selected another"
+        );
+        assert_eq!(st.selected_item_id.as_deref(), Some("item-b"));
+        assert!(
+            st.banner
+                .as_ref()
+                .is_some_and(|(is_err, msg)| *is_err && msg.contains("操作已取消"))
+        );
+
+        // 5. Committed vault_revision change MUST trigger UI reload even if a subsequent sync
+        //    failed (last_sync_failed = true) before the next poll (round 4 M1).
+        let mut fresh_item = other_item.clone();
+        fresh_item.name = "Fresh After Sync+Fail".into();
+        let fresh_summary = fresh_item.summary();
+        let srv5 = MockCtlServer::start(3, move |req| match req {
+            RpcRequest::Status => {
+                let mut dst = make_test_daemon_status(true, Some(1), UI_VERSION, None, false);
+                dst.sync_revision = 6;
+                dst.vault_revision = 2;
+                dst.last_sync_failed = true;
+                dst.last_sync_at = Some(1_700_001_000);
+                RpcResponse::Status(dst)
+            }
+            RpcRequest::ListVaultForSession { .. } => RpcResponse::Vault {
+                folders: vec![],
+                items: vec![fresh_summary.clone()],
+            },
+            RpcRequest::GetVaultItemForSession { id, .. } => {
+                assert_eq!(id, fresh_item.id);
+                RpcResponse::VaultItem(fresh_item.clone())
+            }
+            other => panic!("unexpected rpc: {other:?}"),
+        });
+        st.ctl_pipe = Some(srv5.sock_path.clone());
+        st.ipc_token_path = srv5.token_path.clone();
+        st.last_seen_vault_revision = 1;
+        assert!(st.verify_active_session());
+        assert_eq!(st.last_seen_vault_revision, 2);
+        assert_eq!(st.items[0].name, "Fresh After Sync+Fail");
+
+        // 6. Calling reload_vault_items_with_activity while edit_draft is active MUST preserve
+        //    selected_detail & edit_draft and defer reload (round 4 M2).
+        let cur_detail = st.selected_detail.clone().unwrap();
+        let mut edit_draft = VaultEditDraft::from_item(1, &cur_detail);
+        edit_draft.name.text = "Still Editing".into();
+        st.edit_draft = Some(edit_draft);
+        st.pending_vault_reload = false;
+        assert!(st.reload_vault_items_with_activity(true));
+        assert!(st.pending_vault_reload);
+        assert!(st.selected_detail.is_some());
+        assert_eq!(
+            st.edit_draft.as_ref().map(|d| d.name.text.as_str()),
+            Some("Still Editing")
+        );
     }
 }

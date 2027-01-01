@@ -21,6 +21,7 @@ fn sample_status(unlocked: bool) -> DaemonStatus {
         last_sync_at: Some(1_700_000_000),
         last_sync_failed: false,
         sync_revision: 5,
+        vault_revision: 5,
         agent_pipe: AgentPipeStatus::Listening {
             pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
         },
@@ -573,6 +574,7 @@ async fn end_to_end_hmac_ipc_client_against_mock_unix_daemon() {
                 RpcRequest::GetVaultItemForSession {
                     id,
                     expected_session_id: 42,
+                    ..
                 } => {
                     let found = sample_items().into_iter().find(|i| i.id == id).unwrap();
                     RpcResponse::VaultItem(found)
