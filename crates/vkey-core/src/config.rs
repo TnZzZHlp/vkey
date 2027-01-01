@@ -6,6 +6,118 @@ use uuid::Uuid;
 pub const DEFAULT_SERVER_URL: &str = "https://vault.bitwarden.com";
 pub const DEFAULT_SSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
+/// Build-time application version: uses `VKEY_BUILD_VERSION` (e.g. 7-char commit hash on snapshot
+/// builds) when set at compile time, otherwise falls back to `CARGO_PKG_VERSION`.
+pub const APP_VERSION: &str = match option_env!("VKEY_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+const fn parse_build_channel_const(raw: Option<&str>) -> UpdateChannel {
+    match raw {
+        None => UpdateChannel::Stable,
+        Some(s) => match s.as_bytes() {
+            b"stable" => UpdateChannel::Stable,
+            b"snapshot" => UpdateChannel::Snapshot,
+            _ => panic!("invalid VKEY_BUILD_CHANNEL: expected `stable` or `snapshot`"),
+        },
+    }
+}
+
+const fn parse_build_sequence_const(raw: Option<&str>) -> u64 {
+    let Some(s) = raw else {
+        return 0;
+    };
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        panic!("VKEY_BUILD_SEQUENCE cannot be empty");
+    }
+    let mut acc: u64 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            panic!("invalid VKEY_BUILD_SEQUENCE: expected unsigned integer");
+        }
+        let digit = (b - b'0') as u64;
+        let Some(mul) = acc.checked_mul(10) else {
+            panic!("VKEY_BUILD_SEQUENCE overflowed u64");
+        };
+        let Some(next) = mul.checked_add(digit) else {
+            panic!("VKEY_BUILD_SEQUENCE overflowed u64");
+        };
+        acc = next;
+        i += 1;
+    }
+    acc
+}
+
+/// Build-time update channel (`stable` or `snapshot`), validated at compile time.
+pub const CURRENT_BUILD_CHANNEL: UpdateChannel =
+    parse_build_channel_const(option_env!("VKEY_BUILD_CHANNEL"));
+
+/// Build-time monotonic sequence baseline (`0` when unset), validated at compile time.
+pub const BUILD_SEQUENCE: u64 = parse_build_sequence_const(option_env!("VKEY_BUILD_SEQUENCE"));
+
+const fn is_valid_snapshot_hash_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 7 || bytes.len() > 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let is_hex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f');
+        if !is_hex {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn looks_like_semver_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let start = if bytes[0] == b'v' { 1 } else { 0 };
+    if start >= bytes.len() || !(bytes[start] >= b'0' && bytes[start] <= b'9') {
+        return false;
+    }
+    let mut i = start;
+    let mut dots = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            dots += 1;
+        }
+        i += 1;
+    }
+    dots >= 2
+}
+
+const _: () = {
+    let ver = APP_VERSION.as_bytes();
+    match CURRENT_BUILD_CHANNEL {
+        UpdateChannel::Snapshot => {
+            if !is_valid_snapshot_hash_bytes(ver) {
+                panic!(
+                    "VKEY_BUILD_VERSION must be a 7..=40 lowercase hex commit hash when VKEY_BUILD_CHANNEL=snapshot"
+                );
+            }
+        }
+        UpdateChannel::Stable => {
+            if !looks_like_semver_bytes(ver) {
+                panic!("VKEY_BUILD_VERSION must be a SemVer version when VKEY_BUILD_CHANNEL=stable");
+            }
+        }
+    }
+};
+
+/// Build-time update channel string (`"stable"` or `"snapshot"`).
+pub const BUILD_CHANNEL_STR: &str = match CURRENT_BUILD_CHANNEL {
+    UpdateChannel::Stable => "stable",
+    UpdateChannel::Snapshot => "snapshot",
+};
+
 pub const DEFAULT_VAULT_SIDEBAR_WIDTH: f32 = 196.0;
 pub const MIN_VAULT_SIDEBAR_WIDTH: f32 = 150.0;
 pub const MAX_VAULT_SIDEBAR_WIDTH: f32 = 360.0;
@@ -81,6 +193,91 @@ impl ThemeMode {
     }
 }
 
+/// Update release channel preference (`stable` or `snapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Snapshot,
+}
+
+impl UpdateChannel {
+    pub const ALL: &'static [UpdateChannel] = &[UpdateChannel::Stable, UpdateChannel::Snapshot];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Snapshot => "snapshot",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stable" => Some(Self::Stable),
+            "snapshot" => Some(Self::Snapshot),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "稳定版",
+            Self::Snapshot => "快照版",
+        }
+    }
+}
+
+/// Returns the compile-time build channel of the running binary.
+pub fn current_build_channel() -> UpdateChannel {
+    CURRENT_BUILD_CHANNEL
+}
+
+/// Strips whitespace and at most one leading `'v'` prefix.
+pub fn normalize_version_str(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('v').unwrap_or(trimmed)
+}
+
+/// Returns true iff `raw` is a valid lowercase ASCII hex Git commit hash (7..=40 chars).
+pub fn is_valid_snapshot_hash(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (7..=40).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validates whether `raw` conforms to the expected version format for `channel`:
+/// - `Stable`: strict SemVer (allowing at most one leading `'v'`)
+/// - `Snapshot`: 7..=40 lowercase ASCII hex commit hash
+pub fn is_valid_channel_version(channel: UpdateChannel, raw: &str) -> bool {
+    match channel {
+        UpdateChannel::Stable => semver::Version::parse(normalize_version_str(raw)).is_ok(),
+        UpdateChannel::Snapshot => is_valid_snapshot_hash(raw),
+    }
+}
+
+/// Formats a version string for human display:
+/// - Strict SemVer versions (e.g. `"0.3.0"` or `"v0.3.0"`) -> `"v0.3.0"`
+/// - Snapshot commit hashes (e.g. `"a1b2c3d"`) or non-SemVer strings -> displayed as-is without `"v"`
+pub fn format_display_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = normalize_version_str(trimmed);
+    if semver::Version::parse(normalized).is_ok() {
+        format!("v{normalized}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn default_legacy_update_channel() -> UpdateChannel {
+    UpdateChannel::Stable
+}
+
 /// Persistent non-secret configuration stored in `%LOCALAPPDATA%\vkey\config.json`.
 /// Never stores plaintext master passwords.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +299,8 @@ pub struct VkeyConfig {
     /// Optional override for the SSH Agent named pipe (defaults to `\\.\pipe\openssh-ssh-agent`).
     pub pipe_name_override: Option<String>,
     pub auto_check_updates: bool,
+    #[serde(default = "default_legacy_update_channel")]
+    pub update_channel: UpdateChannel,
 }
 
 impl Default for VkeyConfig {
@@ -120,6 +319,7 @@ impl Default for VkeyConfig {
             launch_at_login: false,
             pipe_name_override: None,
             auto_check_updates: true,
+            update_channel: current_build_channel(),
         }
     }
 }
@@ -167,9 +367,17 @@ impl VkeyConfig {
         Self::data_dir().join("ipc.token")
     }
 
-    /// Persisted updater monotonic sequence state path.
+    /// Persisted updater monotonic sequence state path (stable channel).
     pub fn update_state_path() -> PathBuf {
         Self::data_dir().join("update_state.json")
+    }
+
+    /// Persisted updater monotonic sequence state path for a specific update channel.
+    pub fn update_state_path_for_channel(channel: UpdateChannel) -> PathBuf {
+        match channel {
+            UpdateChannel::Stable => Self::update_state_path(),
+            UpdateChannel::Snapshot => Self::data_dir().join("update_state_snapshot.json"),
+        }
     }
 
     /// UI-owned layout preferences (Vault three-column widths), never written by `vkey-daemon`.
@@ -222,8 +430,59 @@ mod tests {
         let loaded = VkeyConfig::load_or_default(&path).unwrap();
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.effective_ssh_pipe_name(), r"\\.\pipe\vkey-ssh-agent");
+        assert_eq!(loaded.update_channel, current_build_channel());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_channel_roundtrip_legacy_default_and_display_version() {
+        let legacy: VkeyConfig = serde_json::from_str(r#"{"email":"bob@example.com"}"#).unwrap();
+        assert_eq!(legacy.update_channel, UpdateChannel::Stable);
+
+        let snap: VkeyConfig =
+            serde_json::from_str(r#"{"update_channel":"snapshot"}"#).unwrap();
+        assert_eq!(snap.update_channel, UpdateChannel::Snapshot);
+        assert_eq!(UpdateChannel::parse("stable"), Some(UpdateChannel::Stable));
+        assert_eq!(UpdateChannel::parse("SNAPSHOT"), Some(UpdateChannel::Snapshot));
+        assert_eq!(UpdateChannel::parse("beta"), None);
+
+        assert_eq!(format_display_version("0.3.0"), "v0.3.0");
+        assert_eq!(format_display_version("v0.3.0"), "v0.3.0");
+        assert_eq!(format_display_version("1.0.0-rc.1"), "v1.0.0-rc.1");
+        assert_eq!(format_display_version("vv0.3.0"), "vv0.3.0");
+        assert_eq!(format_display_version("1.foo"), "1.foo");
+        assert_eq!(format_display_version("1."), "1.");
+        assert_eq!(format_display_version("a1b2c3d"), "a1b2c3d");
+        assert_eq!(format_display_version("0123456"), "0123456");
+        assert_eq!(format_display_version(""), "");
+
+        assert!(is_valid_channel_version(UpdateChannel::Stable, "0.3.0"));
+        assert!(is_valid_channel_version(UpdateChannel::Stable, "v0.3.0"));
+        assert!(!is_valid_channel_version(UpdateChannel::Stable, "vv0.3.0"));
+        assert!(!is_valid_channel_version(UpdateChannel::Stable, "abcdef1"));
+        assert!(is_valid_channel_version(UpdateChannel::Snapshot, "a1b2c3d"));
+        assert!(is_valid_channel_version(
+            UpdateChannel::Snapshot,
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(!is_valid_channel_version(UpdateChannel::Snapshot, "e4f5g6h"));
+        assert!(!is_valid_channel_version(UpdateChannel::Snapshot, "ABCDEF1"));
+        assert!(!is_valid_channel_version(UpdateChannel::Snapshot, "0.3.0"));
+        assert!(!is_valid_channel_version(UpdateChannel::Snapshot, "abc123"));
+
+        assert_eq!(
+            VkeyConfig::update_state_path_for_channel(UpdateChannel::Stable)
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("update_state.json")
+        );
+        assert_eq!(
+            VkeyConfig::update_state_path_for_channel(UpdateChannel::Snapshot)
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("update_state_snapshot.json")
+        );
     }
 
     #[test]

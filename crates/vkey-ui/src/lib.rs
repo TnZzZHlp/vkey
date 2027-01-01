@@ -26,7 +26,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 const COPY_TOAST_TTL: Duration = Duration::from_secs(3);
 const UPDATE_UP_TO_DATE_TTL: Duration = Duration::from_secs(3);
-pub(crate) const UI_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const UI_VERSION: &str = vkey_core::APP_VERSION;
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/vkey-icon.png");
 pub(crate) const VAULT_DIVIDER_WIDTH: f32 = 1.0;
 pub(crate) const VAULT_SPLITTER_HIT_WIDTH: f32 = 8.0;
@@ -105,7 +105,9 @@ pub(crate) fn resolve_vault_column_widths(
 
 pub(crate) fn format_version_mismatch_banner(daemon_version: &str) -> String {
     format!(
-        "界面版本 (v{UI_VERSION}) 与后台服务版本 (v{daemon_version}) 不一致，请从系统托盘完全退出 VKey 后重新启动"
+        "界面版本 ({}) 与后台服务版本 ({}) 不一致，请从系统托盘完全退出 VKey 后重新启动",
+        vkey_core::format_display_version(UI_VERSION),
+        vkey_core::format_display_version(daemon_version)
     )
 }
 
@@ -1134,10 +1136,17 @@ impl UiState {
                 self.banner = None;
             }
         }
-        let daemon_ver = st.update.current_version.trim().trim_start_matches('v');
-        if !daemon_ver.is_empty() && daemon_ver != UI_VERSION {
-            if self.dismissed_mismatch_version.as_deref() != Some(daemon_ver) {
-                self.daemon_version_mismatch = Some(daemon_ver.to_string());
+        let daemon_ver = vkey_core::normalize_version_str(&st.update.current_version);
+        let ui_ver = vkey_core::normalize_version_str(UI_VERSION);
+        let channel_mismatch = st.update.current_channel != vkey_core::current_build_channel();
+        if (!daemon_ver.is_empty() && daemon_ver != ui_ver) || channel_mismatch {
+            let mismatch_key = if channel_mismatch && daemon_ver == ui_ver {
+                format!("{daemon_ver} ({})", st.update.current_channel.label())
+            } else {
+                daemon_ver.to_string()
+            };
+            if self.dismissed_mismatch_version.as_deref() != Some(mismatch_key.as_str()) {
+                self.daemon_version_mismatch = Some(mismatch_key);
                 self.dismissed_mismatch_version = None;
             }
         } else {
@@ -1197,7 +1206,7 @@ impl UiState {
             .status
             .as_ref()
             .and_then(|st| st.update.available_version.as_deref())
-            .map(|v| v.trim().trim_start_matches('v'))
+            .map(vkey_core::normalize_version_str)
             .filter(|v| !v.is_empty());
         let can_apply_update = self
             .status
@@ -1208,7 +1217,7 @@ impl UiState {
                 self.update_up_to_date
                     .as_ref()
                     .filter(|(_, expires_at)| now < *expires_at)
-                    .map(|(v, _)| v.trim().trim_start_matches('v'))
+                    .map(|(v, _)| vkey_core::normalize_version_str(v))
             })
             .flatten();
 
@@ -1238,7 +1247,10 @@ impl UiState {
             )
         } else if can_apply_update {
             let (a11y_label, label) = match available_ver {
-                Some(v) => (format!("应用更新，版本 v{v}"), format!("更新 v{v}")),
+                Some(v) => {
+                    let disp = vkey_core::format_display_version(v);
+                    (format!("应用更新，版本 {disp}"), format!("更新 {disp}"))
+                }
                 None => ("立即应用更新".to_string(), "立即更新".to_string()),
             };
             (
@@ -1255,9 +1267,10 @@ impl UiState {
                     "已是最新".to_string(),
                 )
             } else {
+                let disp = vkey_core::format_display_version(ver);
                 (
-                    format!("已是最新版本 v{ver}，重新检查更新"),
-                    format!("已是最新 v{ver}"),
+                    format!("已是最新版本 {disp}，重新检查更新"),
+                    format!("已是最新 {disp}"),
                 )
             };
             (
@@ -1774,7 +1787,8 @@ impl UiState {
                 }
                 match ev.result {
                     Ok(RpcResponse::Status(st)) => {
-                        let daemon_ver = st.update.current_version.trim().trim_start_matches('v');
+                        let daemon_ver =
+                            vkey_core::normalize_version_str(&st.update.current_version);
                         let upgraded = !daemon_ver.is_empty()
                             && daemon_ver != confirm.pre_daemon_version
                             && confirm
@@ -1782,11 +1796,12 @@ impl UiState {
                                 .as_deref()
                                 .is_none_or(|exp| daemon_ver == exp);
                         if upgraded {
+                            let disp = vkey_core::format_display_version(daemon_ver);
                             self.update_handoff_confirming = None;
                             self.pending_update_versions = None;
                             self.banner = Some((
                                 false,
-                                format!("后台服务已升级至 v{daemon_ver}，正在重启界面…"),
+                                format!("后台服务已升级至 {disp}，正在重启界面…"),
                             ));
                             self.pending_quit = true;
                         } else if confirm.started_at.elapsed() >= Duration::from_secs(5) {
@@ -1982,7 +1997,11 @@ impl UiState {
                         self.update_up_to_date = None;
                         self.banner = Some((
                             false,
-                            format!("发现新版本 v{v}（当前 v{}）", u.current_version),
+                            format!(
+                                "发现新版本 {}（当前 {}）",
+                                vkey_core::format_display_version(&v),
+                                vkey_core::format_display_version(&u.current_version)
+                            ),
                         ));
                         self.refresh_preserving_active_session(false);
                     }
@@ -1998,7 +2017,7 @@ impl UiState {
                                         .update
                                         .available_version
                                         .as_deref()
-                                        .is_none_or(|v| v.trim().trim_start_matches('v').is_empty())
+                                        .is_none_or(|v| vkey_core::normalize_version_str(v).is_empty())
                             });
                         if still_up_to_date {
                             self.set_update_up_to_date(u.current_version);
@@ -2163,7 +2182,20 @@ impl UiState {
         match self.rpc(RpcRequest::UpdateSettings {
             config: self.config.clone(),
         }) {
-            Ok(RpcResponse::Ok { message }) => self.banner = Some((false, message)),
+            Ok(RpcResponse::Ok { message }) => {
+                if prev.update_channel != self.config.update_channel {
+                    self.rpc_generation = self.rpc_generation.wrapping_add(1);
+                    self.update_up_to_date = None;
+                    if let Some(status) = self.status.as_mut() {
+                        status.update.checked_channel = None;
+                        status.update.available_version = None;
+                        status.update.available_channel = None;
+                        status.update.release_notes = None;
+                        status.update.ready_to_apply = false;
+                    }
+                }
+                self.banner = Some((false, message));
+            }
             Ok(RpcResponse::Error { message }) | Err(message) => {
                 // Strictly roll back if UpdateSettings failed, even when GetSettings also fails.
                 if let Ok(RpcResponse::Settings(cfg)) = self.rpc(RpcRequest::GetSettings) {
@@ -2235,15 +2267,15 @@ impl UiState {
         let pre_daemon_ver = self
             .status
             .as_ref()
-            .map(|st| st.update.current_version.trim().trim_start_matches('v'))
+            .map(|st| vkey_core::normalize_version_str(&st.update.current_version))
             .filter(|v| !v.is_empty())
-            .unwrap_or(UI_VERSION)
+            .unwrap_or_else(|| vkey_core::normalize_version_str(UI_VERSION))
             .to_string();
         let expected_ver = self
             .status
             .as_ref()
             .and_then(|st| st.update.available_version.as_deref())
-            .map(|v| v.trim().trim_start_matches('v'))
+            .map(vkey_core::normalize_version_str)
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned);
         self.pending_update_versions = Some((pre_daemon_ver, expected_ver));
@@ -3136,7 +3168,10 @@ mod tests {
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
                 current_version: "0.1.0".into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: None,
+                available_channel: None,
                 release_notes: None,
                 ready_to_apply: false,
             },
@@ -3234,7 +3269,10 @@ mod tests {
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
                 current_version: UI_VERSION.into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: None,
+                available_channel: None,
                 release_notes: None,
                 ready_to_apply: false,
             },
@@ -3585,7 +3623,10 @@ mod tests {
                         session_monitor_active: true,
                         update: vkey_ipc::UpdateInfo {
                             current_version: UI_VERSION.into(),
+                            current_channel: vkey_core::current_build_channel(),
+                            checked_channel: None,
                             available_version: None,
+                            available_channel: None,
                             release_notes: None,
                             ready_to_apply: false,
                         },
@@ -3793,7 +3834,10 @@ mod tests {
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
                 current_version: "9.9.9".into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: None,
+                available_channel: None,
                 release_notes: None,
                 ready_to_apply: false,
             },
@@ -3844,7 +3888,10 @@ mod tests {
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
                 current_version: UI_VERSION.into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: None,
+                available_channel: None,
                 release_notes: None,
                 ready_to_apply: false,
             },
@@ -3901,7 +3948,10 @@ mod tests {
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
                 current_version: "8.8.8".into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: Some("9.9.9".into()),
+                available_channel: Some(vkey_core::UpdateChannel::Stable),
                 release_notes: None,
                 ready_to_apply: true,
             },
@@ -3978,7 +4028,10 @@ mod tests {
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
                 current_version: "9.9.9".into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: None,
+                available_channel: None,
                 release_notes: None,
                 ready_to_apply: false,
             },
@@ -3991,17 +4044,37 @@ mod tests {
         assert!(format_version_mismatch_banner("9.9.9").contains("系统托盘完全退出"));
         assert!(poll_session_watchdog_at(&mut st, 1_700_000_000));
         assert!(!poll_session_watchdog_at(&mut st, 1_700_000_000));
+        let ui_disp = vkey_core::format_display_version(UI_VERSION);
+        let default_channel_suffix = match vkey_core::current_build_channel() {
+            vkey_core::UpdateChannel::Stable => "",
+            vkey_core::UpdateChannel::Snapshot => "（快照版）",
+        };
         assert_eq!(
-            screen_settings::format_settings_version(Some("9.9.9")),
-            format!("v{UI_VERSION}（后台 v9.9.9）")
+            screen_settings::format_settings_version(Some("9.9.9"), None),
+            format!("{ui_disp}（后台 v9.9.9）")
         );
         assert_eq!(
-            screen_settings::format_settings_version(None),
-            format!("v{UI_VERSION}")
+            screen_settings::format_settings_version(None, None),
+            format!("{ui_disp}{default_channel_suffix}")
         );
         assert_eq!(
-            screen_settings::format_settings_version(Some("  ")),
-            format!("v{UI_VERSION}")
+            screen_settings::format_settings_version(Some("  "), None),
+            format!("{ui_disp}{default_channel_suffix}")
+        );
+        assert_eq!(
+            screen_settings::format_settings_version(
+                Some(UI_VERSION),
+                Some(vkey_core::UpdateChannel::Snapshot)
+            ),
+            format!("{ui_disp}（快照版）")
+        );
+        assert_eq!(
+            screen_settings::format_settings_version(Some("a1b2c3d"), None),
+            if vkey_core::normalize_version_str(UI_VERSION) == "a1b2c3d" {
+                format!("{ui_disp}{default_channel_suffix}")
+            } else {
+                format!("{ui_disp}（后台 a1b2c3d）")
+            }
         );
 
         // Dismissing mismatch keeps it dismissed across repeated refreshes of the same version,
@@ -4014,14 +4087,15 @@ mod tests {
         st.apply_daemon_status(daemon_st.clone());
         assert_eq!(st.daemon_version_mismatch.as_deref(), Some("9.9.10"));
 
-        // Once daemon version matches UI_VERSION again, mismatch clears and watchdog redraws.
+        // Once daemon version & channel match UI again, mismatch clears and watchdog redraws.
         daemon_st.update.current_version = UI_VERSION.into();
+        daemon_st.update.current_channel = vkey_core::current_build_channel();
         st.apply_daemon_status(daemon_st);
         assert!(st.daemon_version_mismatch.is_none());
         assert!(poll_session_watchdog_at(&mut st, 1_700_000_000));
         assert_eq!(
-            screen_settings::format_settings_version(Some(UI_VERSION)),
-            format!("v{UI_VERSION}")
+            screen_settings::format_settings_version(Some(UI_VERSION), None),
+            format!("{ui_disp}{default_channel_suffix}")
         );
     }
 
@@ -4051,7 +4125,10 @@ mod tests {
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
                 current_version: UI_VERSION.into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: available_version.map(ToOwned::to_owned),
+                available_channel: available_version.map(|_| vkey_core::UpdateChannel::Stable),
                 release_notes: Some("Bug fixes".into()),
                 ready_to_apply,
             },
@@ -4135,7 +4212,10 @@ mod tests {
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
                 current_version: UI_VERSION.into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: None,
+                available_channel: None,
                 release_notes: None,
                 ready_to_apply: false,
             },
@@ -4348,7 +4428,10 @@ mod tests {
             session_monitor_active: true,
             update: vkey_ipc::UpdateInfo {
                 current_version: current_version.into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: available_version.map(ToOwned::to_owned),
+                available_channel: available_version.map(|_| vkey_core::UpdateChannel::Stable),
                 release_notes: Some("Security & stability improvements".into()),
                 ready_to_apply,
             },
@@ -4588,7 +4671,10 @@ mod tests {
             kind: AsyncRpcKind::CheckUpdate,
             result: Ok(RpcResponse::Update(vkey_ipc::UpdateInfo {
                 current_version: UI_VERSION.into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: Some("9.9.9".into()),
+                available_channel: Some(vkey_core::UpdateChannel::Stable),
                 release_notes: None,
                 ready_to_apply: false,
             })),
@@ -6026,15 +6112,16 @@ mod tests {
         // 1. Deterministic TTL boundaries (0ms, 2999ms -> UpToDate; 3000ms, 3001ms -> Default).
         let base = Instant::now();
         let deadline_3s = base + UPDATE_UP_TO_DATE_TTL;
+        let ui_disp = vkey_core::format_display_version(UI_VERSION);
         let mut st = sample_state(Screen::Vault);
         st.status = Some(make_test_daemon_status(true, Some(1), UI_VERSION, None, false));
-        st.update_up_to_date = Some((format!("v{UI_VERSION}"), deadline_3s));
+        st.update_up_to_date = Some((ui_disp.clone(), deadline_3s));
 
         for offset_ms in [0u64, 2999] {
             let t = base + Duration::from_millis(offset_ms);
             let (a11y, label, style, disabled, is_apply) = st.toolbar_update_descriptor_at(t);
-            assert_eq!(a11y, format!("已是最新版本 v{UI_VERSION}，重新检查更新"));
-            assert_eq!(label, format!("已是最新 v{UI_VERSION}"));
+            assert_eq!(a11y, format!("已是最新版本 {ui_disp}，重新检查更新"));
+            assert_eq!(label, format!("已是最新 {ui_disp}"));
             assert_eq!(style, components::ToolbarUpdateStyle::UpToDate);
             assert!(!disabled);
             assert!(!is_apply);
@@ -6242,7 +6329,10 @@ mod tests {
                 kind: AsyncRpcKind::CheckUpdate,
                 result: Ok(RpcResponse::Update(vkey_ipc::UpdateInfo {
                     current_version: UI_VERSION.into(),
+                    current_channel: vkey_core::current_build_channel(),
+                    checked_channel: None,
                     available_version: None,
+                    available_channel: None,
                     release_notes: None,
                     ready_to_apply: false,
                 })),
@@ -6278,7 +6368,10 @@ mod tests {
             kind: AsyncRpcKind::CheckUpdate,
             result: Ok(RpcResponse::Update(vkey_ipc::UpdateInfo {
                 current_version: UI_VERSION.into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: None,
+                available_channel: None,
                 release_notes: None,
                 ready_to_apply: false,
             })),
@@ -6326,7 +6419,10 @@ mod tests {
             kind: AsyncRpcKind::CheckUpdate,
             result: Ok(RpcResponse::Update(vkey_ipc::UpdateInfo {
                 current_version: UI_VERSION.into(),
+                current_channel: vkey_core::current_build_channel(),
+                checked_channel: None,
                 available_version: None,
+                available_channel: None,
                 release_notes: None,
                 ready_to_apply: false,
             })),

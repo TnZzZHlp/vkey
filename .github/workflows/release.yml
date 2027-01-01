@@ -45,18 +45,72 @@ jobs:
         with:
           shared-key: win-msvc-release
 
+      - name: Validate release tag, key config, and compute build sequence
+        env:
+          HAS_DEDICATED_SNAPSHOT_KEY: ${{ secrets.VKEY_SNAPSHOT_SIGNING_KEY_HEX != '' }}
+          SNAPSHOT_PUBKEY_HEX: ${{ vars.VKEY_SNAPSHOT_PUBKEY_HEX }}
+        run: |
+          set -euo pipefail
+          if [ "${HAS_DEDICATED_SNAPSHOT_KEY}" = "true" ] && [ -z "${SNAPSHOT_PUBKEY_HEX:-}" ]; then
+            echo "::error::VKEY_SNAPSHOT_SIGNING_KEY_HEX is configured without matching vars.VKEY_SNAPSHOT_PUBKEY_HEX"
+            exit 1
+          fi
+          if [ "${HAS_DEDICATED_SNAPSHOT_KEY}" != "true" ] && [ -n "${SNAPSHOT_PUBKEY_HEX:-}" ]; then
+            echo "::error::vars.VKEY_SNAPSHOT_PUBKEY_HEX is set without secrets.VKEY_SNAPSHOT_SIGNING_KEY_HEX"
+            exit 1
+          fi
+          if [ -n "${SNAPSHOT_PUBKEY_HEX:-}" ]; then
+            if [[ ! "${SNAPSHOT_PUBKEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]] || [[ "${SNAPSHOT_PUBKEY_HEX}" =~ ^0{64}$ ]]; then
+              echo "::error::vars.VKEY_SNAPSHOT_PUBKEY_HEX must be a non-zero 64-char hex Ed25519 public key"
+              exit 1
+            fi
+          fi
+          tag="${{ github.ref_name }}"
+          version="${tag#v}"
+          cargo_ver="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$cargo_ver" ] || [ "$version" != "$cargo_ver" ]; then
+            echo "::error::Release tag version (${version}) does not match Cargo.toml workspace.package.version (${cargo_ver})"
+            exit 1
+          fi
+          seq="$(date -u +%s)"
+          echo "RELEASE_VERSION=${version}" >> "$GITHUB_ENV"
+          echo "RELEASE_SEQ=${seq}" >> "$GITHUB_ENV"
+
       - name: Build release vkey.exe & vkey-cli.exe (x86_64-pc-windows-msvc)
-        run: cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p vkey -p vkey-cli --bin vkey --bin vkey-cli
+        env:
+          SNAPSHOT_PUBKEY_HEX: ${{ vars.VKEY_SNAPSHOT_PUBKEY_HEX }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SNAPSHOT_PUBKEY_HEX:-}" ]; then
+            export VKEY_SNAPSHOT_PUBKEY_HEX="$SNAPSHOT_PUBKEY_HEX"
+          fi
+          VKEY_BUILD_VERSION="${RELEASE_VERSION}" \
+          VKEY_BUILD_CHANNEL="stable" \
+          VKEY_BUILD_SEQUENCE="${RELEASE_SEQ}" \
+          cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p vkey -p vkey-cli --bin vkey --bin vkey-cli
+
+      - name: Build vkey-sign-manifest tool (without signing secrets in env)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          SNAPSHOT_PUBKEY_HEX: ${{ vars.VKEY_SNAPSHOT_PUBKEY_HEX }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SNAPSHOT_PUBKEY_HEX:-}" ]; then
+            export VKEY_SNAPSHOT_PUBKEY_HEX="$SNAPSHOT_PUBKEY_HEX"
+          fi
+          if command -v clang >/dev/null && command -v ld.lld >/dev/null; then
+            export RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld"
+          fi
+          cargo build --locked -p vkey-sign-manifest
 
       - name: Create .tar.zst and sign schema 1 update.json
         env:
           VKEY_UPDATE_SIGNING_KEY_HEX: ${{ secrets.VKEY_UPDATE_SIGNING_KEY_HEX }}
-          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           set -euo pipefail
           tag="${{ github.ref_name }}"
-          version="${tag#v}"
-          seq="$(date -u +%s)"
+          version="${RELEASE_VERSION}"
+          seq="${RELEASE_SEQ}"
           mkdir -p dist
           cp target/x86_64-pc-windows-msvc/release/vkey.exe dist/vkey.exe
           cp target/x86_64-pc-windows-msvc/release/vkey-cli.exe dist/vkey-cli.exe
@@ -69,11 +123,9 @@ jobs:
           archive="dist/vkey-${tag}-windows-x86_64.tar.zst"
           url="https://github.com/${{ github.repository }}/releases/download/${tag}/vkey-${tag}-windows-x86_64.tar.zst"
 
-          # Sign & self-verify schema 1 update.json (native Linux dev build, no LTO)
-          if command -v clang >/dev/null && command -v ld.lld >/dev/null; then
-            export RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld"
-          fi
-          cargo run -p vkey-sign-manifest -- \
+          ./target/debug/vkey-sign-manifest \
+            --channel stable \
+            -- \
             "$version" "$seq" "$archive" "$url" "dist/update.json" "vkey ${tag} release"
 
       - uses: actions/upload-artifact@v4

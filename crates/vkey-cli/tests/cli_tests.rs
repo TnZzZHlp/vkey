@@ -30,7 +30,10 @@ fn sample_status(unlocked: bool) -> DaemonStatus {
         session_monitor_active: true,
         update: UpdateInfo {
             current_version: "0.2.4".into(),
+            current_channel: vkey_core::UpdateChannel::Stable,
+            checked_channel: Some(vkey_core::UpdateChannel::Stable),
             available_version: None,
+            available_channel: None,
             release_notes: None,
             ready_to_apply: false,
         },
@@ -612,4 +615,29 @@ async fn end_to_end_hmac_ipc_client_against_mock_unix_daemon() {
 
     srv.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn format_status_displays_snapshot_and_cross_channel_versions_accurately() {
+    let stable_checked = vkey_cli::output::format_status(Some(&sample_status(true)), false);
+    assert!(stable_checked.contains("Version:     v0.2.4 (up to date)"));
+
+    let mut snap = sample_status(true);
+    snap.update = UpdateInfo {
+        current_version: "a1b2c3d".into(),
+        current_channel: vkey_core::UpdateChannel::Snapshot,
+        checked_channel: None,
+        available_version: Some("0.3.0".into()),
+        available_channel: Some(vkey_core::UpdateChannel::Stable),
+        release_notes: None,
+        ready_to_apply: true,
+    };
+    let cross_out = vkey_cli::output::format_status(Some(&snap), false);
+    assert!(cross_out.contains("Version:     a1b2c3d [snapshot] -> v0.3.0 [stable] available"));
+
+    snap.update.available_version = None;
+    snap.update.available_channel = None;
+    let unchecked_out = vkey_cli::output::format_status(Some(&snap), false);
+    assert!(unchecked_out.contains("Version:     a1b2c3d [snapshot]"));
+    assert!(!unchecked_out.contains("(up to date)"));
 }

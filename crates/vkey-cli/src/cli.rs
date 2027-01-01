@@ -5,7 +5,7 @@ use vkey_core::VaultItemKind;
 #[derive(Debug, Parser)]
 #[command(
     name = "vkey-cli",
-    version,
+    version = vkey_core::APP_VERSION,
     about = "VKey Bitwarden & SSH Agent 命令行客户端",
     propagate_version = true
 )]

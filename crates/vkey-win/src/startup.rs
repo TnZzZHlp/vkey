@@ -727,6 +727,31 @@ pub struct UpdateTxnJournal {
     pub cli_mode: UpdateCliMode,
     pub prev_seq: u64,
     pub new_seq: u64,
+    pub channel: UpdateTxnChannel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateTxnChannel {
+    #[default]
+    Stable,
+    Snapshot,
+}
+
+impl UpdateTxnChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Snapshot => "snapshot",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "stable" => Some(Self::Stable),
+            "snapshot" => Some(Self::Snapshot),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,6 +814,166 @@ pub fn update_txn_journal_path(current_exe: &Path) -> std::path::PathBuf {
     current_exe.with_file_name("vkey.update-txn")
 }
 
+/// Companion snapshot file holding the serialized previous and target `UpdateSequenceState` JSON
+/// so crash recovery preserves full artifact bindings (`version` + `sha256`) without changing the
+/// legacy 4-line `vkey.update-txn` journal format.
+pub fn update_txn_state_snapshot_path(current_exe: &Path) -> std::path::PathBuf {
+    current_exe.with_file_name("vkey.update-txn-state")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateTxnStateSnapshot {
+    pub prev_state_json: Option<String>,
+    pub new_state_json: String,
+}
+
+/// Atomically writes and syncs the companion update transaction state snapshot using an exact
+/// byte-length-prefixed format (lossless for arbitrary JSON whitespace/newlines).
+pub fn write_update_txn_state_snapshot(
+    current_exe: &Path,
+    snapshot: &UpdateTxnStateSnapshot,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let snap_path = update_txn_state_snapshot_path(current_exe);
+    let tmp_path = append_suffix(&snap_path, ".tmp");
+    let mut body = Vec::new();
+    match &snapshot.prev_state_json {
+        Some(prev) => {
+            writeln!(&mut body, "prev={}", prev.len())?;
+            body.extend_from_slice(prev.as_bytes());
+            body.push(b'\n');
+        }
+        None => {
+            body.extend_from_slice(b"prev=none\n");
+        }
+    }
+    writeln!(&mut body, "new={}", snapshot.new_state_json.len())?;
+    body.extend_from_slice(snapshot.new_state_json.as_bytes());
+    body.push(b'\n');
+
+    let mut f = std::fs::File::create(&tmp_path)?;
+    f.write_all(&body)?;
+    f.sync_all()?;
+    drop(f);
+    if let Err(err) = std::fs::rename(&tmp_path, &snap_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn parse_update_txn_state_snapshot(bytes: &[u8]) -> Option<UpdateTxnStateSnapshot> {
+    fn take_line(buf: &[u8]) -> Option<(&str, &[u8])> {
+        let pos = buf.iter().position(|&b| b == b'\n')?;
+        let line = std::str::from_utf8(&buf[..pos]).ok()?;
+        Some((line, &buf[pos + 1..]))
+    }
+
+    let (prev_hdr, rest) = take_line(bytes)?;
+    let (prev_state_json, rest) = if prev_hdr == "prev=none" {
+        (None, rest)
+    } else {
+        let len: usize = prev_hdr.strip_prefix("prev=")?.parse().ok()?;
+        let next_idx = len.checked_add(1)?;
+        if rest.get(len) != Some(&b'\n') {
+            return None;
+        }
+        let s = std::str::from_utf8(rest.get(..len)?).ok()?.to_string();
+        (Some(s), rest.get(next_idx..)?)
+    };
+
+    let (new_hdr, rest) = take_line(rest)?;
+    let new_len: usize = new_hdr.strip_prefix("new=")?.parse().ok()?;
+    let expected_len = new_len.checked_add(1)?;
+    if rest.len() != expected_len || rest.get(new_len) != Some(&b'\n') {
+        return None;
+    }
+    let new_state_json = std::str::from_utf8(rest.get(..new_len)?).ok()?.to_string();
+    Some(UpdateTxnStateSnapshot {
+        prev_state_json,
+        new_state_json,
+    })
+}
+
+enum SnapshotReadOutcome {
+    Absent,
+    Valid(UpdateTxnStateSnapshot),
+    InvalidOrError,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedSequenceStateCheck {
+    last_accepted_sequence: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    last_accepted_version: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    last_accepted_sha256: Option<String>,
+}
+
+fn parse_strict_sequence_state_json(json: &str) -> Option<u64> {
+    let parsed: PersistedSequenceStateCheck = serde_json::from_str(json).ok()?;
+    Some(parsed.last_accepted_sequence)
+}
+
+fn read_update_txn_state_snapshot_strict(
+    current_exe: &Path,
+    journal: UpdateTxnJournal,
+) -> SnapshotReadOutcome {
+    let path = update_txn_state_snapshot_path(current_exe);
+    let raw = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return SnapshotReadOutcome::Absent;
+        }
+        Err(err) => {
+            warn!(path = %path.display(), %err, "failed to read update transaction state snapshot");
+            return SnapshotReadOutcome::InvalidOrError;
+        }
+    };
+    let Some(snap) = parse_update_txn_state_snapshot(&raw) else {
+        warn!(path = %path.display(), "malformed update transaction state snapshot");
+        return SnapshotReadOutcome::InvalidOrError;
+    };
+    if parse_strict_sequence_state_json(&snap.new_state_json) != Some(journal.new_seq) {
+        warn!(path = %path.display(), "update transaction state snapshot new_seq mismatch or invalid JSON");
+        return SnapshotReadOutcome::InvalidOrError;
+    }
+    match &snap.prev_state_json {
+        Some(prev_json) => {
+            if parse_strict_sequence_state_json(prev_json) != Some(journal.prev_seq) {
+                warn!(path = %path.display(), "update transaction state snapshot prev_seq mismatch or invalid JSON");
+                return SnapshotReadOutcome::InvalidOrError;
+            }
+        }
+        None if journal.prev_seq != 0 => {
+            warn!(path = %path.display(), "update transaction state snapshot missing prev_state_json for non-zero prev_seq");
+            return SnapshotReadOutcome::InvalidOrError;
+        }
+        None => {}
+    }
+    SnapshotReadOutcome::Valid(snap)
+}
+
+fn write_raw_state_json(state_path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = state_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = state_path.with_extension("json.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    if let Err(err) = std::fs::rename(&tmp, state_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Atomically writes and syncs the update transaction journal so abrupt crashes never leave
 /// a half-written journal file.
 pub fn write_update_txn_journal(
@@ -798,13 +983,24 @@ pub fn write_update_txn_journal(
     use std::io::Write as _;
     let journal_path = update_txn_journal_path(current_exe);
     let tmp_path = append_suffix(&journal_path, ".tmp");
-    let content = format!(
-        "phase={}\ncli_mode={}\nprev_seq={}\nnew_seq={}\n",
-        journal.phase.as_str(),
-        journal.cli_mode.as_str(),
-        journal.prev_seq,
-        journal.new_seq
-    );
+    // Emit the legacy 4-line format for `Stable` so switching back to an older stable release
+    // remains forward-compatible with older parsers that reject unknown keys.
+    let content = match journal.channel {
+        UpdateTxnChannel::Stable => format!(
+            "phase={}\ncli_mode={}\nprev_seq={}\nnew_seq={}\n",
+            journal.phase.as_str(),
+            journal.cli_mode.as_str(),
+            journal.prev_seq,
+            journal.new_seq,
+        ),
+        UpdateTxnChannel::Snapshot => format!(
+            "phase={}\ncli_mode={}\nprev_seq={}\nnew_seq={}\nchannel=snapshot\n",
+            journal.phase.as_str(),
+            journal.cli_mode.as_str(),
+            journal.prev_seq,
+            journal.new_seq,
+        ),
+    };
     let mut f = std::fs::File::create(&tmp_path)?;
     f.write_all(content.as_bytes())?;
     f.sync_all()?;
@@ -823,6 +1019,7 @@ pub fn parse_update_txn_journal(content: &str) -> Option<UpdateTxnJournal> {
     let mut cli_mode = None;
     let mut prev_seq = None;
     let mut new_seq = None;
+    let mut channel = None;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -855,6 +1052,12 @@ pub fn parse_update_txn_journal(content: &str) -> Option<UpdateTxnJournal> {
                 }
                 new_seq = Some(v.parse::<u64>().ok()?);
             }
+            "channel" => {
+                if channel.is_some() {
+                    return None;
+                }
+                channel = Some(UpdateTxnChannel::parse(v)?);
+            }
             _ => return None,
         }
     }
@@ -864,7 +1067,16 @@ pub fn parse_update_txn_journal(content: &str) -> Option<UpdateTxnJournal> {
         cli_mode: cli_mode?,
         prev_seq: prev_seq?,
         new_seq: new_seq?,
+        // Legacy 4-line journals without `channel=` belong to the stable channel.
+        channel: channel.unwrap_or(UpdateTxnChannel::Stable),
     })
+}
+
+fn resolve_state_path_for_channel(state_path: &Path, channel: UpdateTxnChannel) -> std::path::PathBuf {
+    match channel {
+        UpdateTxnChannel::Stable => state_path.to_path_buf(),
+        UpdateTxnChannel::Snapshot => state_path.with_file_name("update_state_snapshot.json"),
+    }
 }
 
 fn write_update_sequence_json(state_path: &Path, seq: u64) -> std::io::Result<()> {
@@ -934,11 +1146,25 @@ fn complete_forward_cli_and_sequence(
             return false;
         }
     }
-    if let Some(state_path) = update_state_path
-        && let Err(err) = write_update_sequence_json(state_path, journal.new_seq)
-    {
-        warn!(%err, "failed to persist new sequence during crash recovery");
-        return false;
+    if let Some(state_path) = update_state_path {
+        let channel_state_path = resolve_state_path_for_channel(state_path, journal.channel);
+        let write_res = match read_update_txn_state_snapshot_strict(current_exe, journal) {
+            SnapshotReadOutcome::Valid(snap) => {
+                write_raw_state_json(&channel_state_path, &snap.new_state_json)
+            }
+            SnapshotReadOutcome::Absent if journal.channel == UpdateTxnChannel::Stable => {
+                // Legacy 4-line stable journals never wrote a companion state snapshot.
+                write_update_sequence_json(&channel_state_path, journal.new_seq)
+            }
+            SnapshotReadOutcome::Absent | SnapshotReadOutcome::InvalidOrError => {
+                warn!("missing or invalid update transaction state snapshot during forward recovery; preserving recovery files");
+                return false;
+            }
+        };
+        if let Err(err) = write_res {
+            warn!(%err, "failed to persist new sequence during crash recovery");
+            return false;
+        }
     }
     let committed = UpdateTxnJournal {
         phase: UpdateTxnPhase::Committed,
@@ -1013,10 +1239,15 @@ pub fn recover_interrupted_update(current_exe: &Path, update_state_path: Option<
             let main_old_present = main_old.is_file();
             let main_new_present = main_new.is_file();
             if !main_old_present {
-                // Main binary was never moved: discard only `.new` staging files and journal.
+                // Main binary was never moved: discard `.new` staging files, remove journal FIRST,
+                // then remove companion state snapshot so a crash never leaves a journal without snapshot.
                 remove_old_backup_with_retry(&main_new);
                 remove_old_backup_with_retry(&cli_new);
-                std::fs::remove_file(&journal_path).is_ok()
+                let removed = std::fs::remove_file(&journal_path).is_ok();
+                if removed {
+                    remove_old_backup_with_retry(&update_txn_state_snapshot_path(current_exe));
+                }
+                removed
             } else if !main_new_present && current_exe.is_file() {
                 // Main binary already committed before crash: complete forward CLI + sequence.
                 complete_forward_cli_and_sequence(
@@ -1062,15 +1293,35 @@ pub fn recover_interrupted_update(current_exe: &Path, update_state_path: Option<
                     }
                 }
             }
-            if let Some(state_path) = update_state_path
-                && let Err(err) = write_update_sequence_json(state_path, journal.prev_seq)
-            {
-                warn!(%err, "failed to restore previous sequence during rollback recovery");
-                return false;
+            if let Some(state_path) = update_state_path {
+                let channel_state_path = resolve_state_path_for_channel(state_path, journal.channel);
+                let restore_res = match read_update_txn_state_snapshot_strict(current_exe, journal) {
+                    SnapshotReadOutcome::Valid(snap) => match snap.prev_state_json {
+                        Some(prev_json) => write_raw_state_json(&channel_state_path, &prev_json),
+                        None => write_update_sequence_json(&channel_state_path, journal.prev_seq),
+                    },
+                    SnapshotReadOutcome::Absent if journal.channel == UpdateTxnChannel::Stable => {
+                        write_update_sequence_json(&channel_state_path, journal.prev_seq)
+                    }
+                    SnapshotReadOutcome::Absent | SnapshotReadOutcome::InvalidOrError => {
+                        warn!("missing or invalid update transaction state snapshot during rollback recovery; preserving recovery files");
+                        return false;
+                    }
+                };
+                if let Err(err) = restore_res {
+                    warn!(%err, "failed to restore previous sequence during rollback recovery");
+                    return false;
+                }
             }
             remove_old_backup_with_retry(&main_new);
             remove_old_backup_with_retry(&cli_new);
-            std::fs::remove_file(&journal_path).is_ok()
+            // Delete journal BEFORE companion state snapshot so a crash between deletions never
+            // leaves a journal without its artifact-binding snapshot.
+            let removed = std::fs::remove_file(&journal_path).is_ok();
+            if removed {
+                remove_old_backup_with_retry(&update_txn_state_snapshot_path(current_exe));
+            }
+            removed
         }
         UpdateTxnPhase::Committed => true,
     }
@@ -1113,7 +1364,18 @@ pub fn cleanup_old_executable_with_state_path(
         remove_old_backup_with_retry(&cli_new);
     }
 
-    let _ = std::fs::remove_file(&journal_path);
+    // Remove journal FIRST; only remove companion state snapshot if journal is confirmed gone.
+    let journal_gone = match std::fs::remove_file(&journal_path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            warn!(path = %journal_path.display(), %err, "failed to remove committed update journal; preserving state snapshot");
+            false
+        }
+    };
+    if journal_gone {
+        let _ = std::fs::remove_file(update_txn_state_snapshot_path(current_exe));
+    }
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
@@ -1177,10 +1439,13 @@ mod tests {
 
         let state_path = dir.join("update_state.json");
 
-        // 0. Strict journal parser rejects missing/duplicate/invalid fields
+        // 0. Strict journal parser rejects missing/duplicate/invalid fields and defaults legacy 4-line journals to stable
         assert!(parse_update_txn_journal("phase=main_committed\n").is_none());
         assert!(parse_update_txn_journal("phase=rolling_back\ncli_mode=invalid\nprev_seq=1\nnew_seq=2\n").is_none());
         assert!(parse_update_txn_journal("phase=rolling_back\nphase=committed\ncli_mode=replaced\nprev_seq=1\nnew_seq=2\n").is_none());
+        assert!(parse_update_txn_journal("phase=rolling_back\ncli_mode=replaced\nprev_seq=1\nnew_seq=2\nchannel=beta\n").is_none());
+        let legacy_parsed = parse_update_txn_journal("phase=committed\ncli_mode=replaced\nprev_seq=1\nnew_seq=2\n").unwrap();
+        assert_eq!(legacy_parsed.channel, UpdateTxnChannel::Stable);
 
         // 1. Crash during `preparing` BEFORE main moved (`main_old` absent): discard `.new`, keep old CLI
         std::fs::write(&exe, b"old-binary").unwrap();
@@ -1193,6 +1458,7 @@ mod tests {
                 cli_mode: UpdateCliMode::Replaced,
                 prev_seq: 1,
                 new_seq: 2,
+                channel: UpdateTxnChannel::Stable,
             },
         )
         .unwrap();
@@ -1214,6 +1480,7 @@ mod tests {
                 cli_mode: UpdateCliMode::Replaced,
                 prev_seq: 1,
                 new_seq: 2,
+                channel: UpdateTxnChannel::Stable,
             },
         )
         .unwrap();
@@ -1237,6 +1504,7 @@ mod tests {
                 cli_mode: UpdateCliMode::Replaced,
                 prev_seq: 1,
                 new_seq: 2,
+                channel: UpdateTxnChannel::Stable,
             },
         )
         .unwrap();
@@ -1245,6 +1513,150 @@ mod tests {
         assert_eq!(std::fs::read(&cli).unwrap(), b"old-cli");
         assert!(std::fs::read_to_string(&state_path).unwrap().contains("1"));
         assert!(!journal.exists());
+
+        // 3b. Stable journal writes exact legacy 4-line format (forward-compatible with older stable binaries)
+        write_update_txn_journal(
+            &exe,
+            UpdateTxnJournal {
+                phase: UpdateTxnPhase::Committed,
+                cli_mode: UpdateCliMode::Replaced,
+                prev_seq: 1,
+                new_seq: 2,
+                channel: UpdateTxnChannel::Stable,
+            },
+        )
+        .unwrap();
+        let stable_raw = std::fs::read_to_string(&journal).unwrap();
+        assert!(!stable_raw.contains("channel="));
+        assert_eq!(stable_raw.lines().count(), 4);
+        assert_eq!(
+            parse_update_txn_journal(&stable_raw).unwrap().channel,
+            UpdateTxnChannel::Stable
+        );
+        let _ = std::fs::remove_file(&journal);
+
+        // 3c. Snapshot channel forward recovery writes full artifact binding to update_state_snapshot.json without touching stable state
+        let snap_state_path = dir.join("update_state_snapshot.json");
+        std::fs::write(&exe, b"snap-binary").unwrap();
+        std::fs::write(&old, b"old-binary").unwrap();
+        std::fs::write(&cli, b"old-cli").unwrap();
+        std::fs::write(&cli_new, b"snap-cli").unwrap();
+        write_update_txn_state_snapshot(
+            &exe,
+            &UpdateTxnStateSnapshot {
+                prev_state_json: Some(
+                    r#"{"last_accepted_sequence":10,"last_accepted_version":"1111111","last_accepted_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.into(),
+                ),
+                new_state_json: r#"{"last_accepted_sequence":25,"last_accepted_version":"abcdef1","last_accepted_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#.into(),
+            },
+        )
+        .unwrap();
+        write_update_txn_journal(
+            &exe,
+            UpdateTxnJournal {
+                phase: UpdateTxnPhase::MainCommitted,
+                cli_mode: UpdateCliMode::Replaced,
+                prev_seq: 10,
+                new_seq: 25,
+                channel: UpdateTxnChannel::Snapshot,
+            },
+        )
+        .unwrap();
+        cleanup_old_executable_with_state_path(&exe, Some(&state_path));
+        assert_eq!(std::fs::read(&cli).unwrap(), b"snap-cli");
+        let recovered_snap = std::fs::read_to_string(&snap_state_path).unwrap();
+        assert!(recovered_snap.contains("25"));
+        assert!(recovered_snap.contains("abcdef1"));
+        assert!(recovered_snap.contains("bbbbbbbb"));
+        assert!(std::fs::read_to_string(&state_path).unwrap().contains("1"));
+        assert!(!update_txn_state_snapshot_path(&exe).exists());
+
+        // 3d. Snapshot channel rollback recovery restores full previous artifact binding without touching stable state
+        std::fs::write(&exe, b"snap-v2").unwrap();
+        std::fs::write(&old, b"snap-v1").unwrap();
+        std::fs::write(&cli, b"snap-cli-v2").unwrap();
+        std::fs::write(&cli_old, b"snap-cli-v1").unwrap();
+        write_update_txn_state_snapshot(
+            &exe,
+            &UpdateTxnStateSnapshot {
+                prev_state_json: Some(recovered_snap),
+                new_state_json: r#"{"last_accepted_sequence":30,"last_accepted_version":"2222222","last_accepted_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}"#.into(),
+            },
+        )
+        .unwrap();
+        write_update_txn_journal(
+            &exe,
+            UpdateTxnJournal {
+                phase: UpdateTxnPhase::RollingBack,
+                cli_mode: UpdateCliMode::Replaced,
+                prev_seq: 25,
+                new_seq: 30,
+                channel: UpdateTxnChannel::Snapshot,
+            },
+        )
+        .unwrap();
+        cleanup_old_executable_with_state_path(&exe, Some(&state_path));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"snap-v1");
+        assert_eq!(std::fs::read(&cli).unwrap(), b"snap-cli-v1");
+        let rolled_back_snap = std::fs::read_to_string(&snap_state_path).unwrap();
+        assert!(rolled_back_snap.contains("25"));
+        assert!(rolled_back_snap.contains("abcdef1"));
+        assert!(rolled_back_snap.contains("bbbbbbbb"));
+        assert!(std::fs::read_to_string(&state_path).unwrap().contains("1"));
+        assert!(!update_txn_state_snapshot_path(&exe).exists());
+
+        // 3e. Corrupt, malformed-JSON, mismatched-seq, overflow-length, or missing state snapshot
+        //     for snapshot-channel journal MUST fail closed and preserve recovery files!
+        assert!(parse_update_txn_state_snapshot(b"prev=18446744073709551615\nnew=0\n\n").is_none());
+        assert!(parse_update_txn_state_snapshot(b"prev=none\nnew=18446744073709551615\n").is_none());
+
+        std::fs::write(&exe, b"snap-v3").unwrap();
+        std::fs::write(&old, b"snap-v2").unwrap();
+        write_update_txn_journal(
+            &exe,
+            UpdateTxnJournal {
+                phase: UpdateTxnPhase::MainCommitted,
+                cli_mode: UpdateCliMode::Unchanged,
+                prev_seq: 25,
+                new_seq: 35,
+                channel: UpdateTxnChannel::Snapshot,
+            },
+        )
+        .unwrap();
+        for bad_new_json in [
+            r#"{"last_accepted_sequence":35.5}"#,
+            r#"{"last_accepted_sequence":35"#,
+            r#"{"nested":{"last_accepted_sequence":35},"last_accepted_sequence":10}"#,
+            r#"{"last_accepted_sequence":99}"#,
+        ] {
+            write_update_txn_state_snapshot(
+                &exe,
+                &UpdateTxnStateSnapshot {
+                    prev_state_json: Some(r#"{"last_accepted_sequence":25}"#.into()),
+                    new_state_json: bad_new_json.into(),
+                },
+            )
+            .unwrap();
+            assert!(!recover_interrupted_update(&exe, Some(&state_path)));
+            assert!(old.exists());
+            assert!(journal.exists());
+        }
+        // `prev=none` when `prev_seq != 0` must also fail closed!
+        write_update_txn_state_snapshot(
+            &exe,
+            &UpdateTxnStateSnapshot {
+                prev_state_json: None,
+                new_state_json: r#"{"last_accepted_sequence":35}"#.into(),
+            },
+        )
+        .unwrap();
+        assert!(!recover_interrupted_update(&exe, Some(&state_path)));
+        // Missing snapshot for snapshot-channel journal also fails closed
+        let _ = std::fs::remove_file(update_txn_state_snapshot_path(&exe));
+        assert!(!recover_interrupted_update(&exe, Some(&state_path)));
+        assert!(old.exists());
+        let _ = std::fs::remove_file(&journal);
+        let _ = std::fs::remove_file(&old);
 
         // 4. Malformed journal -> returns false and preserves backups!
         std::fs::write(&old, b"keep-me").unwrap();

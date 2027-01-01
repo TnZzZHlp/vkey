@@ -12,7 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
 use tracing::{error, info, warn};
 use vkey_bw::{BitwardenClient, BitwardenError, SyncResponse, extract_vault_data};
-use vkey_core::{LockPolicy, UserSymmetricKey, VaultItem, VaultState, VkeyConfig};
+use vkey_core::{
+    BUILD_SEQUENCE, LockPolicy, UpdateChannel, UserSymmetricKey, VaultItem, VaultState, VkeyConfig,
+    current_build_channel,
+};
 use vkey_ipc::{
     AgentPipeStatus, DaemonStatus, IpcRequestEnvelope, IpcResponseEnvelope, RpcRequest,
     RpcResponse, UpdateInfo, compute_server_proof, control_pipe_name, read_ipc_async,
@@ -32,9 +35,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::tray::{TrayCommand, spawn_tray};
 use crate::updater::{
-    CURRENT_VERSION, Schema1Manifest, StagedUpdate, UpdateSequenceState, UpdaterError,
-    check_for_update, download_and_stage_update, replace_current_executable,
-    rollback_executable_replacement,
+    CURRENT_VERSION, Schema1Manifest, StagedUpdate, TARGET_KEY_WIN_X64, UpdateSequenceState,
+    UpdaterError, check_for_update, download_and_stage_update, effective_high_water,
+    replace_current_executable, rollback_executable_replacement, sequence_policy_for_update,
 };
 
 /// DPAPI-protected recovery bundle stored in `%LOCALAPPDATA%\vkey\wrapped_key.dpapi`.
@@ -288,6 +291,46 @@ fn generate_session_id() -> u64 {
     u64::from_ne_bytes(bytes) | 1
 }
 
+struct UpdateCheckState {
+    info: UpdateInfo,
+    pending_manifest: Option<Schema1Manifest>,
+    channel_generation: u64,
+    next_check_generation: u64,
+    last_committed_check_generation: u64,
+}
+
+impl UpdateCheckState {
+    fn initial() -> Self {
+        Self {
+            info: UpdateInfo {
+                current_version: CURRENT_VERSION.to_string(),
+                current_channel: current_build_channel(),
+                checked_channel: None,
+                available_version: None,
+                available_channel: None,
+                release_notes: None,
+                ready_to_apply: false,
+            },
+            pending_manifest: None,
+            channel_generation: 0,
+            next_check_generation: 0,
+            last_committed_check_generation: 0,
+        }
+    }
+
+    fn clear_available(&mut self, bump_generation: bool) {
+        self.pending_manifest = None;
+        self.info.checked_channel = None;
+        self.info.available_version = None;
+        self.info.available_channel = None;
+        self.info.release_notes = None;
+        self.info.ready_to_apply = false;
+        if bump_generation {
+            self.channel_generation = self.channel_generation.wrapping_add(1);
+        }
+    }
+}
+
 struct DaemonShared {
     config: Mutex<VkeyConfig>,
     config_path: PathBuf,
@@ -307,8 +350,11 @@ struct DaemonShared {
     /// Serializes concurrent `RpcRequest::Sync` operations (UI + tray) so older responses
     /// can never overwrite newer ones out of order.
     sync_op_lock: tokio::sync::Mutex<()>,
-    /// Serializes concurrent `RpcRequest::ApplyUpdate` operations so two clients cannot race
-    /// on staging, replacing `vkey.exe`, or spawning replacement daemons.
+    /// Serializes concurrent `RpcRequest::UpdateSettings` operations so registry side effects
+    /// and channel-switch checks can never interleave out of order.
+    settings_op_lock: tokio::sync::Mutex<()>,
+    /// Serializes concurrent `RpcRequest::ApplyUpdate` and update-channel switches so two clients
+    /// cannot race on channel change, staging, replacing `vkey.exe`, or spawning replacement daemons.
     update_op_lock: tokio::sync::Mutex<()>,
     /// Set once an in-place update has been committed (or hit an unrecoverable rollback failure)
     /// so further replacement attempts are blocked until restart.
@@ -319,13 +365,83 @@ struct DaemonShared {
     sync_status: Mutex<SyncStatusState>,
     lock_policy: Mutex<LockPolicy>,
     agent_pipe_status: Mutex<AgentPipeStatus>,
-    update_info: Mutex<UpdateInfo>,
-    pending_manifest: Mutex<Option<Schema1Manifest>>,
+    /// Single mutex protecting `UpdateInfo`, `pending_manifest`, and `channel_generation` atomically.
+    update_state: Mutex<UpdateCheckState>,
     staged_update: Mutex<Option<StagedUpdate>>,
     shutdown: Notify,
 }
 
 impl DaemonShared {
+    fn snapshot_update_channel_and_gen(&self) -> (UpdateChannel, u64) {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.update_state.lock().unwrap_or_else(|e| e.into_inner());
+        (cfg.update_channel, st.channel_generation)
+    }
+
+    fn begin_update_check(&self) -> (UpdateChannel, u64, u64) {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.update_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.next_check_generation = st.next_check_generation.wrapping_add(1);
+        (
+            cfg.update_channel,
+            st.channel_generation,
+            st.next_check_generation,
+        )
+    }
+
+    fn commit_update_check_result(
+        &self,
+        expected_channel: UpdateChannel,
+        expected_channel_gen: u64,
+        check_gen: u64,
+        info: UpdateInfo,
+        manifest: Option<Schema1Manifest>,
+    ) -> bool {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.update_state.lock().unwrap_or_else(|e| e.into_inner());
+        if cfg.update_channel != expected_channel
+            || st.channel_generation != expected_channel_gen
+            || check_gen <= st.last_committed_check_generation
+        {
+            return false;
+        }
+        st.last_committed_check_generation = check_gen;
+        st.info = info;
+        st.pending_manifest = manifest;
+        true
+    }
+
+    fn clear_superseded_pending_manifest(
+        &self,
+        expected_channel_gen: u64,
+        expected_check_gen: u64,
+        manifest: &Schema1Manifest,
+    ) -> bool {
+        let mut st = self.update_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.channel_generation != expected_channel_gen
+            || st.last_committed_check_generation != expected_check_gen
+        {
+            return false;
+        }
+        let target_matches = st.pending_manifest.as_ref().is_some_and(|m| {
+            m.channel == manifest.channel
+                && m.sequence == manifest.sequence
+                && m.version == manifest.version
+                && matches!(
+                    (
+                        m.targets.get(TARGET_KEY_WIN_X64),
+                        manifest.targets.get(TARGET_KEY_WIN_X64)
+                    ),
+                    (Some(cur_t), Some(exp_t)) if cur_t == exp_t
+                )
+        });
+        if target_matches {
+            st.clear_available(false);
+            true
+        } else {
+            false
+        }
+    }
     fn request_shutdown(&self) {
         self.shutdown_signaled.store(true, Ordering::SeqCst);
         self.shutdown.notify_waiters();
@@ -410,9 +526,10 @@ impl DaemonShared {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let update = self
-            .update_info
+            .update_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .info
             .clone();
         let cache_bytes = std::fs::metadata(&self.vault_cache_path).map_or(0, |m| m.len());
         let sync_state = *self
@@ -611,13 +728,7 @@ async fn run_async(
         agent_pipe_status: Mutex::new(AgentPipeStatus::Listening {
             pipe_name: pipe_name.clone(),
         }),
-        update_info: Mutex::new(UpdateInfo {
-            current_version: CURRENT_VERSION.to_string(),
-            available_version: None,
-            release_notes: None,
-            ready_to_apply: false,
-        }),
-        pending_manifest: Mutex::new(None),
+        update_state: Mutex::new(UpdateCheckState::initial()),
         staged_update: Mutex::new(None),
         config: Mutex::new(config),
         config_path,
@@ -629,6 +740,7 @@ async fn run_async(
         cache_generation: AtomicU64::new(0),
         dpapi_persist_dirty: AtomicBool::new(false),
         sync_op_lock: tokio::sync::Mutex::new(()),
+        settings_op_lock: tokio::sync::Mutex::new(()),
         update_op_lock: tokio::sync::Mutex::new(()),
         update_committed: AtomicBool::new(!update_recovery_ok),
         shutdown_signaled: AtomicBool::new(false),
@@ -750,9 +862,15 @@ async fn run_async(
             let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
             loop {
                 interval.tick().await;
-                if let Ok((info, manifest)) = check_for_update().await {
-                    *s.update_info.lock().unwrap_or_else(|e| e.into_inner()) = info;
-                    *s.pending_manifest.lock().unwrap_or_else(|e| e.into_inner()) = manifest;
+                let (channel, expected_channel_gen, check_gen) = s.begin_update_check();
+                if let Ok((info, manifest)) = check_for_update(channel).await {
+                    let _ = s.commit_update_check_result(
+                        channel,
+                        expected_channel_gen,
+                        check_gen,
+                        info,
+                        manifest,
+                    );
                 }
             }
         });
@@ -1054,35 +1172,87 @@ async fn handle_apply_update(shared: Arc<DaemonShared>) -> RpcOutcome {
             message: "更新已完成替换，请从系统托盘完全退出 VKey 后重新启动".into(),
         });
     }
-    let manifest = shared
-        .pending_manifest
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let (manifest, expected_gen, expected_check_gen) = {
+        let st = shared.update_state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.pending_manifest.clone(),
+            st.channel_generation,
+            st.last_committed_check_generation,
+        )
+    };
     let Some(manifest) = manifest else {
         return RpcOutcome::reply(RpcResponse::Error {
             message: "当前没有可应用的已验签更新，请先检查更新".into(),
         });
     };
-    // Revalidate monotonic sequence immediately before staging/committing under lock.
-    let seq_path = VkeyConfig::update_state_path();
-    let seq_state = UpdateSequenceState::load(&seq_path);
-    if manifest.sequence <= seq_state.last_accepted_sequence {
+    let Some(manifest_channel) = UpdateChannel::parse(&manifest.channel) else {
         return RpcOutcome::reply(RpcResponse::Error {
-            message: format!(
-                "更新序列号 {} 不高于当前已接受序列号 {}，已拒绝回滚",
-                manifest.sequence, seq_state.last_accepted_sequence
-            ),
+            message: format!("未知的更新通道 `{}`，请重新检查更新", manifest.channel),
+        });
+    };
+    let (cur_channel, cur_gen) = shared.snapshot_update_channel_and_gen();
+    if cur_channel != manifest_channel || cur_gen != expected_gen {
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: "更新通道已变更，请重新检查更新".into(),
         });
     }
-    let staged = match download_and_stage_update(&manifest).await {
+    // Revalidate monotonic sequence strictly before staging/committing under lock.
+    let seq_path = VkeyConfig::update_state_path_for_channel(manifest_channel);
+    let seq_state = match UpdateSequenceState::load_strict(&seq_path) {
+        Ok(state) => state,
+        Err(e) => {
+            return RpcOutcome::reply(RpcResponse::Error {
+                message: format!("读取更新序列状态失败: {e}"),
+            });
+        }
+    };
+    let high_water = effective_high_water(
+        manifest_channel,
+        current_build_channel(),
+        &seq_state,
+        BUILD_SEQUENCE,
+    );
+    if let Err(e) =
+        sequence_policy_for_update(manifest_channel, current_build_channel(), high_water)
+            .check(manifest.sequence)
+    {
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: e.to_string(),
+        });
+    }
+    if let Some(target) = manifest.targets.get(TARGET_KEY_WIN_X64)
+        && let Err(e) = seq_state.verify_equal_sequence_artifact(
+            manifest.sequence,
+            &manifest.version,
+            &target.sha256,
+        )
+    {
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: e.to_string(),
+        });
+    }
+    let staged = match download_and_stage_update(&manifest, manifest_channel).await {
         Ok(s) => s,
         Err(e) => {
+            if matches!(e, UpdaterError::SnapshotSuperseded) {
+                shared.clear_superseded_pending_manifest(
+                    expected_gen,
+                    expected_check_gen,
+                    &manifest,
+                );
+            }
             return RpcOutcome::reply(RpcResponse::Error {
                 message: e.to_string(),
             });
         }
     };
+    let (post_dl_channel, post_dl_gen) = shared.snapshot_update_channel_and_gen();
+    if post_dl_channel != manifest_channel || post_dl_gen != expected_gen {
+        let _ = std::fs::remove_dir_all(&staged.staging_dir);
+        return RpcOutcome::reply(RpcResponse::Error {
+            message: "下载期间更新通道已变更，已取消应用更新，请重新检查".into(),
+        });
+    }
     let current_exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -1099,7 +1269,10 @@ async fn handle_apply_update(shared: Arc<DaemonShared>) -> RpcOutcome {
         &current_exe,
         &staged.staged_binary,
         staged.staged_cli_binary.as_deref(),
+        staged.channel,
         staged.sequence,
+        &staged.version,
+        &staged.sha256,
         launch_at_login,
     ) {
         Ok(txn) => txn,
@@ -2238,6 +2411,21 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
         RpcRequest::GetSettings => RpcResponse::Settings(shared.config_snapshot()),
 
         RpcRequest::UpdateSettings { mut config } => {
+            // Serialize all UpdateSettings requests so two concurrent settings updates can never
+            // interleave registry side effects with channel-switch checks.
+            let _settings_guard = shared.settings_op_lock.lock().await;
+            // Try-lock `update_op_lock` and pre-check channel switches BEFORE any external side
+            // effects (such as modifying the HKCU Run registry key) so rejected requests leave
+            // zero side effects.
+            let _update_guard = shared.update_op_lock.try_lock().ok();
+            if _update_guard.is_none()
+                && shared.config_snapshot().update_channel != config.update_channel
+            {
+                return RpcResponse::Error {
+                    message: "更新正在进行中，无法切换更新通道".into(),
+                };
+            }
+
             if let Ok(exe) = std::env::current_exe()
                 && let Err(err) = set_launch_at_login(config.launch_at_login, &exe)
             {
@@ -2251,6 +2439,12 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
             {
                 let mut vault = shared.vault.lock().unwrap_or_else(|e| e.into_inner());
                 let mut cur_cfg = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+
+                if cur_cfg.update_channel != config.update_channel && _update_guard.is_none() {
+                    return RpcResponse::Error {
+                        message: "更新正在进行中，无法切换更新通道".into(),
+                    };
+                }
 
                 let account_or_server_changed =
                     cur_cfg.server_url != config.server_url || cur_cfg.email != config.email;
@@ -2362,7 +2556,15 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
                 if clear_dirty_on_commit {
                     shared.dpapi_persist_dirty.store(false, Ordering::SeqCst);
                 }
+                let channel_changed = cur_cfg.update_channel != config.update_channel;
                 *cur_cfg = config;
+                if channel_changed {
+                    shared
+                        .update_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_available(true);
+                }
             }
 
             RpcResponse::Ok {
@@ -2370,17 +2572,29 @@ async fn handle_rpc_regular(shared: Arc<DaemonShared>, req: RpcRequest) -> RpcRe
             }
         }
 
-        RpcRequest::CheckUpdate => match check_for_update().await {
-            Ok((info, manifest)) => {
-                *shared.update_info.lock().unwrap_or_else(|e| e.into_inner()) = info.clone();
-                *shared
-                    .pending_manifest
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = manifest;
-                RpcResponse::Update(info)
+        RpcRequest::CheckUpdate => {
+            let (channel, expected_channel_gen, check_gen) = shared.begin_update_check();
+            match check_for_update(channel).await {
+                Ok((info, manifest)) => {
+                    if shared.commit_update_check_result(
+                        channel,
+                        expected_channel_gen,
+                        check_gen,
+                        info.clone(),
+                        manifest,
+                    ) {
+                        RpcResponse::Update(info)
+                    } else {
+                        RpcResponse::Error {
+                            message: "检查更新期间更新通道已变更或已被更新结果替代，请重新检查".into(),
+                        }
+                    }
+                }
+                Err(e) => RpcResponse::Error {
+                    message: e.to_string(),
+                },
             }
-            Err(e) => RpcResponse::Error { message: e.to_string() },
-        },
+        }
 
         RpcRequest::ApplyUpdate | RpcRequest::Shutdown => {
             unreachable!("handled directly by handle_rpc_with_outcome")
@@ -2697,13 +2911,7 @@ mod tests {
             agent_pipe_status: Mutex::new(AgentPipeStatus::Listening {
                 pipe_name: r"\\.\pipe\openssh-ssh-agent".into(),
             }),
-            update_info: Mutex::new(UpdateInfo {
-                current_version: CURRENT_VERSION.to_string(),
-                available_version: None,
-                release_notes: None,
-                ready_to_apply: false,
-            }),
-            pending_manifest: Mutex::new(None),
+            update_state: Mutex::new(UpdateCheckState::initial()),
             staged_update: Mutex::new(None),
             config: Mutex::new(config),
             config_path,
@@ -2715,6 +2923,7 @@ mod tests {
             cache_generation: AtomicU64::new(0),
             dpapi_persist_dirty: AtomicBool::new(false),
             sync_op_lock: tokio::sync::Mutex::new(()),
+            settings_op_lock: tokio::sync::Mutex::new(()),
             update_op_lock: tokio::sync::Mutex::new(()),
             update_committed: AtomicBool::new(false),
             shutdown_signaled: AtomicBool::new(false),
@@ -3529,6 +3738,7 @@ mod tests {
             cache_generation: AtomicU64::new(0),
             dpapi_persist_dirty: AtomicBool::new(true),
             sync_op_lock: tokio::sync::Mutex::new(()),
+            settings_op_lock: tokio::sync::Mutex::new(()),
             update_op_lock: tokio::sync::Mutex::new(()),
             update_committed: AtomicBool::new(false),
             shutdown_signaled: AtomicBool::new(false),
@@ -3540,13 +3750,7 @@ mod tests {
             agent_pipe_status: Mutex::new(AgentPipeStatus::Listening {
                 pipe_name: "test".into(),
             }),
-            update_info: Mutex::new(UpdateInfo {
-                current_version: CURRENT_VERSION.to_string(),
-                available_version: None,
-                release_notes: None,
-                ready_to_apply: false,
-            }),
-            pending_manifest: Mutex::new(None),
+            update_state: Mutex::new(UpdateCheckState::initial()),
             staged_update: Mutex::new(None),
             shutdown: Notify::new(),
         });
@@ -3601,6 +3805,162 @@ mod tests {
             resp2,
             RpcResponse::Error { ref message } if message.contains("更新已完成替换")
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn switching_update_channel_clears_pending_manifest_and_blocks_races() {
+        let dir = test_temp_dir("channel-switch");
+        let shared = make_test_shared(&dir);
+
+        let (initial_channel, initial_gen, check_gen_1) = shared.begin_update_check();
+        let (_, _, check_gen_2) = shared.begin_update_check();
+        let alt_channel = match initial_channel {
+            UpdateChannel::Stable => UpdateChannel::Snapshot,
+            UpdateChannel::Snapshot => UpdateChannel::Stable,
+        };
+
+        let sample_info = UpdateInfo {
+            current_version: CURRENT_VERSION.to_string(),
+            current_channel: current_build_channel(),
+            checked_channel: Some(initial_channel),
+            available_version: Some("0.4.0".into()),
+            available_channel: Some(initial_channel),
+            release_notes: Some("Stable notes".into()),
+            ready_to_apply: true,
+        };
+        let newer_info = UpdateInfo {
+            available_version: Some("0.5.0".into()),
+            ..sample_info.clone()
+        };
+        let mut sample_targets = std::collections::HashMap::new();
+        sample_targets.insert(
+            TARGET_KEY_WIN_X64.to_string(),
+            crate::updater::ManifestTarget {
+                url: "https://example.com/vkey-0.4.0.tar.zst".into(),
+                size: 1024,
+                sha256: "a".repeat(64),
+                signature: "sig-a".into(),
+            },
+        );
+        let sample_manifest = Schema1Manifest {
+            schema: 1,
+            app: "vkey".into(),
+            artifact: "vkey".into(),
+            channel: initial_channel.as_str().into(),
+            sequence: 100,
+            version: "0.4.0".into(),
+            notes: Some("Stable notes".into()),
+            targets: sample_targets,
+        };
+        // Out-of-order check completions: check 2 commits first, then older check 1 is rejected!
+        assert!(shared.commit_update_check_result(
+            initial_channel,
+            initial_gen,
+            check_gen_2,
+            newer_info,
+            Some(sample_manifest.clone()),
+        ));
+        assert!(!shared.commit_update_check_result(
+            initial_channel,
+            initial_gen,
+            check_gen_1,
+            sample_info.clone(),
+            Some(sample_manifest.clone()),
+        ));
+        assert_eq!(
+            shared
+                .update_state
+                .lock()
+                .unwrap()
+                .info
+                .available_version
+                .as_deref(),
+            Some("0.5.0")
+        );
+
+        // 1. While ApplyUpdate holds update_op_lock, switching update_channel is rejected before side effects!
+        let update_guard = shared.update_op_lock.lock().await;
+        let mut blocked_cfg = shared.config_snapshot();
+        blocked_cfg.update_channel = alt_channel;
+        blocked_cfg.launch_at_login = !blocked_cfg.launch_at_login;
+        let blocked_resp = handle_rpc(
+            shared.clone(),
+            RpcRequest::UpdateSettings {
+                config: blocked_cfg,
+            },
+        )
+        .await;
+        assert!(matches!(
+            blocked_resp,
+            RpcResponse::Error { ref message } if message.contains("无法切换更新通道")
+        ));
+        assert_eq!(shared.config_snapshot().update_channel, initial_channel);
+        drop(update_guard);
+
+        // 2. Switching channel after lock release succeeds, bumps generation, and clears pending state.
+        let mut next_cfg = shared.config_snapshot();
+        next_cfg.update_channel = alt_channel;
+        let resp = handle_rpc(
+            shared.clone(),
+            RpcRequest::UpdateSettings { config: next_cfg },
+        )
+        .await;
+        assert!(matches!(resp, RpcResponse::Ok { .. }));
+        assert_eq!(shared.config_snapshot().update_channel, alt_channel);
+        {
+            let st = shared.update_state.lock().unwrap();
+            assert!(st.pending_manifest.is_none());
+            assert_eq!(st.info.checked_channel, None);
+            assert_eq!(st.info.available_version, None);
+            assert_eq!(st.info.available_channel, None);
+            assert_eq!(st.info.release_notes, None);
+            assert!(!st.info.ready_to_apply);
+            assert_ne!(st.channel_generation, initial_gen);
+        }
+
+        // 3. Stale check result from old generation/channel is atomically rejected and never overwrites.
+        let (_, _, newer_check_gen) = shared.begin_update_check();
+        assert!(!shared.commit_update_check_result(
+            initial_channel,
+            initial_gen,
+            newer_check_gen,
+            sample_info.clone(),
+            Some(sample_manifest.clone()),
+        ));
+        assert!(shared.update_state.lock().unwrap().pending_manifest.is_none());
+
+        // 4. SnapshotSuperseded cleanup must NOT clear a newer check result, missing target, or
+        //    mismatched target signature/size/sha256!
+        let (cur_ch, cur_ch_gen, cg_old) = shared.begin_update_check();
+        let (_, _, cg_new) = shared.begin_update_check();
+        assert!(shared.commit_update_check_result(
+            cur_ch,
+            cur_ch_gen,
+            cg_new,
+            sample_info,
+            Some(sample_manifest.clone()),
+        ));
+        assert!(!shared.clear_superseded_pending_manifest(cur_ch_gen, cg_old, &sample_manifest));
+        assert!(shared.update_state.lock().unwrap().pending_manifest.is_some());
+
+        let mut diff_sig = sample_manifest.clone();
+        diff_sig
+            .targets
+            .get_mut(TARGET_KEY_WIN_X64)
+            .unwrap()
+            .signature = "sig-other".into();
+        assert!(!shared.clear_superseded_pending_manifest(cur_ch_gen, cg_new, &diff_sig));
+        assert!(shared.update_state.lock().unwrap().pending_manifest.is_some());
+
+        let mut missing_target = sample_manifest.clone();
+        missing_target.targets.clear();
+        assert!(!shared.clear_superseded_pending_manifest(cur_ch_gen, cg_new, &missing_target));
+        assert!(shared.update_state.lock().unwrap().pending_manifest.is_some());
+
+        assert!(shared.clear_superseded_pending_manifest(cur_ch_gen, cg_new, &sample_manifest));
+        assert!(shared.update_state.lock().unwrap().pending_manifest.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

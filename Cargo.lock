@@ -3850,6 +3850,7 @@ version = "0.3.0"
 dependencies = [
  "hmac",
  "rand 0.8.8",
+ "semver",
  "serde",
  "serde_json",
  "sha1",
@@ -3915,6 +3916,7 @@ dependencies = [
  "rune-update",
  "serde_json",
  "sha2",
+ "vkey-core",
  "vkey-daemon",
  "zeroize",
 ]
@@ -3936,6 +3938,8 @@ dependencies = [
 name = "vkey-win"
 version = "0.3.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "thiserror 2.0.27",
  "tokio",
  "tracing",

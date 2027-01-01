@@ -111,16 +111,30 @@ pub fn format_status(status: Option<&DaemonStatus>, json: bool) -> Zeroizing<Str
     } else {
         "unavailable"
     };
+    let cur_ver = vkey_core::format_display_version(&sanitize_terminal_text(
+        &s.update.current_version,
+    ));
+    let cur_channel_tag = match s.update.current_channel {
+        vkey_core::UpdateChannel::Stable => "",
+        vkey_core::UpdateChannel::Snapshot => " [snapshot]",
+    };
     let update = match &s.update.available_version {
-        Some(ver) => format!(
-            "{} -> {} available",
-            sanitize_terminal_text(&s.update.current_version),
-            sanitize_terminal_text(ver)
-        ),
-        None => format!(
-            "{} (up to date)",
-            sanitize_terminal_text(&s.update.current_version)
-        ),
+        Some(ver) => {
+            let avail_ver = vkey_core::format_display_version(&sanitize_terminal_text(ver));
+            let avail_channel_tag = match s.update.available_channel {
+                Some(ch) if ch != s.update.current_channel => format!(" [{}]", ch.as_str()),
+                Some(vkey_core::UpdateChannel::Snapshot) => " [snapshot]".to_string(),
+                _ => String::new(),
+            };
+            format!("{cur_ver}{cur_channel_tag} -> {avail_ver}{avail_channel_tag} available")
+        }
+        None => {
+            if s.update.checked_channel.is_some() {
+                format!("{cur_ver}{cur_channel_tag} (up to date)")
+            } else {
+                format!("{cur_ver}{cur_channel_tag}")
+            }
+        }
     };
 
     Zeroizing::new(format!(

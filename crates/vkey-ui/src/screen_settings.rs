@@ -12,7 +12,7 @@ use crate::theme::{
 use crate::{AsyncRpcKind, UiState};
 use rune::tok::motion;
 use rune::{El, ScrollSpec, col, el, row, text};
-use vkey_core::{LockTimeout, ThemeMode};
+use vkey_core::{LockTimeout, ThemeMode, UpdateChannel, format_display_version};
 use vkey_ipc::AgentPipeStatus;
 
 fn setting_row(left: El, right: El) -> El {
@@ -432,6 +432,7 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         s.status
             .as_ref()
             .map(|st| st.update.current_version.as_str()),
+        s.status.as_ref().map(|st| st.update.current_channel),
     );
     let available_ver = s
         .status
@@ -532,25 +533,76 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         );
     if let Some(ver) = available_ver
         .as_deref()
-        .map(|v| v.trim().trim_start_matches('v'))
+        .map(format_display_version)
         .filter(|v| !v.is_empty())
     {
         version_col = version_col.child(
             el().key("update-available-badge")
-                .label(format!("发现新版本 v{ver}"))
+                .label(format!("发现新版本 {ver}"))
                 .max_w(280.0)
                 .px(GUTTER_SM)
                 .py(2.0)
                 .radius(R_FULL)
                 .fill(p.secondary_container)
                 .child(
-                    text(format!("新版本 v{ver}"))
+                    text(format!("新版本 {ver}"))
                         .min_w(0.0)
                         .truncate()
                         .font(MONO_SM)
                         .color(p.on_secondary_container),
                 ),
         );
+    }
+
+    let mut channel_group = row()
+        .padding(GUTTER_XS)
+        .gap(GUTTER_XS)
+        .radius(R_DEFAULT)
+        .fill(p.surface_container_low)
+        .border(1.0, p.outline_variant);
+    for &channel in UpdateChannel::ALL {
+        let active = s.config.update_channel == channel;
+        let mut btn = el()
+            .key(format!("update-channel-{}", channel.as_str()))
+            .px(10.0)
+            .py(4.0)
+            .radius(R_SM)
+            .fill(if active {
+                p.surface_container_lowest
+            } else {
+                p.surface_container_low
+            })
+            .hover_fill(if active || any_busy {
+                if active {
+                    p.surface_container_lowest
+                } else {
+                    p.surface_container_low
+                }
+            } else {
+                p.hover_surface
+            })
+            .focusable(!any_busy)
+            .motion(motion::SNAPPY)
+            .child(
+                text(channel.label())
+                    .font(LABEL_SM)
+                    .color(if active {
+                        p.on_surface
+                    } else {
+                        p.on_surface_variant
+                    }),
+            );
+        if !any_busy {
+            btn = btn.press_scale(0.97).on_press(move |st: &mut UiState| {
+                if st.config.update_channel != channel {
+                    st.update_config(|cfg| cfg.update_channel = channel);
+                }
+            });
+        }
+        if active {
+            btn = btn.border(1.0, p.outline_variant);
+        }
+        channel_group = channel_group.child(btn);
     }
 
     let mut danger_card = card(p)
@@ -575,6 +627,11 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
                     st.update_config(|cfg| cfg.auto_check_updates = !cfg.auto_check_updates);
                 },
             ),
+        ))
+        .child(divider_h(p))
+        .child(setting_row(
+            text("更新通道").font(LABEL_LG).color(p.on_surface),
+            channel_group,
         ))
         .child(divider_h(p))
         .child(version_col);
@@ -674,14 +731,22 @@ pub fn view_settings(s: &UiState, p: &Palette) -> El {
         .child(content)
 }
 
-pub(crate) fn format_settings_version(daemon_version: Option<&str>) -> String {
+pub(crate) fn format_settings_version(
+    daemon_version: Option<&str>,
+    daemon_channel: Option<UpdateChannel>,
+) -> String {
+    let ui_disp = format_display_version(crate::UI_VERSION);
+    let channel_suffix = match daemon_channel.unwrap_or_else(vkey_core::current_build_channel) {
+        UpdateChannel::Stable => "",
+        UpdateChannel::Snapshot => "（快照版）",
+    };
     match daemon_version
-        .map(|v| v.trim().trim_start_matches('v'))
+        .map(vkey_core::normalize_version_str)
         .filter(|v| !v.is_empty())
     {
-        Some(v) if v != crate::UI_VERSION => {
-            format!("v{}（后台 v{v}）", crate::UI_VERSION)
+        Some(v) if v != vkey_core::normalize_version_str(crate::UI_VERSION) => {
+            format!("{ui_disp}（后台 {}）", format_display_version(v))
         }
-        _ => format!("v{}", crate::UI_VERSION),
+        _ => format!("{ui_disp}{channel_suffix}"),
     }
 }

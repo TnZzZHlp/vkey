@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use vkey_core::{SshKeySummary, VaultFolder, VaultItem, VaultItemSummary, VkeyConfig};
+use vkey_core::{SshKeySummary, UpdateChannel, VaultFolder, VaultItem, VaultItemSummary, VkeyConfig};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -115,7 +115,13 @@ pub enum AgentPipeStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateInfo {
     pub current_version: String,
+    #[serde(default)]
+    pub current_channel: UpdateChannel,
+    #[serde(default)]
+    pub checked_channel: Option<UpdateChannel>,
     pub available_version: Option<String>,
+    #[serde(default)]
+    pub available_channel: Option<UpdateChannel>,
     pub release_notes: Option<String>,
     pub ready_to_apply: bool,
 }
@@ -605,6 +611,9 @@ mod tests {
         assert_eq!(status.last_sync_at, None);
         assert!(!status.last_sync_failed);
         assert_eq!(status.sync_revision, 0);
+        assert_eq!(status.update.current_channel, UpdateChannel::Stable);
+        assert_eq!(status.update.checked_channel, None);
+        assert_eq!(status.update.available_channel, None);
     }
 
     #[test]

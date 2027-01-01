@@ -3,7 +3,11 @@ pub mod lock;
 pub mod secret;
 pub mod vault;
 
-pub use config::{LockTimeout, ThemeMode, UiLayoutPrefs, VkeyConfig};
+pub use config::{
+    APP_VERSION, BUILD_CHANNEL_STR, BUILD_SEQUENCE, CURRENT_BUILD_CHANNEL, LockTimeout, ThemeMode,
+    UiLayoutPrefs, UpdateChannel, VkeyConfig, current_build_channel, format_display_version,
+    is_valid_channel_version, is_valid_snapshot_hash, normalize_version_str,
+};
 pub use lock::LockPolicy;
 pub use secret::{SshKeyEntry, SshKeySummary, UserSymmetricKey, VaultState};
 pub use vault::{
